@@ -1,0 +1,208 @@
+from dataclasses import dataclass, field
+
+
+class Node:
+    __slots__ = ()
+
+
+@dataclass
+class Num(Node):
+    raw: str       
+    value: float
+
+
+@dataclass
+class Str(Node):
+    value: str
+
+
+@dataclass
+class Name(Node):
+    name: str         
+
+
+@dataclass
+class ListLit(Node):
+    items: list
+
+
+@dataclass
+class Paren(Node):
+    expr: Node
+
+
+@dataclass
+class Unary(Node):
+    op: str
+    operand: Node
+
+
+@dataclass
+class BinOp(Node):
+    op: str
+    left: Node
+    right: Node
+
+
+@dataclass
+class StrConcat(Node):
+    parts: list
+
+
+@dataclass
+class Call(Node):
+    name: str
+    args: list
+
+
+@dataclass
+class Index(Node):
+    obj: Node
+    index: Node
+
+
+# ---------------- 语句 ----------------
+@dataclass
+class Program(Node):
+    stmts: list
+
+
+@dataclass
+class Mode(Node):
+    name: str
+
+
+@dataclass
+class Decl(Node):
+    kind: str         
+    name: str
+    value: Node
+
+
+@dataclass
+class Assign(Node):
+    name: str
+    value: Node
+
+
+@dataclass
+class MemberAssign(Node):
+    obj: str
+    member: str
+    value: Node
+
+
+@dataclass
+class IndexAssign(Node):
+    path: str
+    index: Node
+    value: Node
+
+
+@dataclass
+class ClassMember(Node):
+    cls: str
+    kind: str
+    member: str
+    value: Node
+
+
+@dataclass
+class Def(Node):
+    name: str
+    params: list
+    body: list
+    decorator: str = None
+    owner: str = None
+    python_name: str = None
+
+
+@dataclass
+class ClassDef(Node):
+    cls: str
+    func: Def
+
+
+@dataclass
+class If(Node):
+    cond: Node
+    then: list
+    otherwise: list = None
+
+
+@dataclass
+class While(Node):
+    cond: Node
+    body: list
+
+
+@dataclass
+class For(Node):
+    var: str
+    start: Node
+    end: Node
+    body: list
+
+
+@dataclass
+class Break(Node):
+    pass
+
+
+@dataclass
+class Return(Node):
+    value: Node = None
+
+
+@dataclass
+class Print(Node):
+    value: Node = None
+
+
+@dataclass
+class Input(Node):
+    value: Node = None
+
+
+@dataclass
+class LenStmt(Node):
+    value: Node
+
+
+@dataclass
+class ExprStmt(Node):
+    expr: Node
+
+
+@dataclass
+class ExprSeq(Node):
+    exprs: list
+
+
+@dataclass
+class Import(Node):
+    rel: str
+    namespace: str = None
+    attribute: bool = False
+
+
+@dataclass
+class Marker(Node):
+    kind: str
+    name: str = None
+
+
+@dataclass
+class LayerBlock(Node):
+    rows: list
+
+
+@dataclass
+class Save(Node):
+    value: Node
+
+
+@dataclass
+class Decorator(Node):
+    name: str
+    double: bool = False

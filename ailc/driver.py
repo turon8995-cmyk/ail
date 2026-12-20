@@ -1,0 +1,103 @@
+import hashlib
+import os
+
+from .frontend import compile_source
+from .sema import analyze
+from .codegen import Emitter
+
+
+class CompileError(Exception):
+    pass
+
+
+def resolve_import(rel):
+    root = os.getcwd()
+    candidates = [
+        os.path.join(root, rel),
+        os.path.join(root, "packages", rel),
+        os.path.abspath(rel),
+    ]
+    for path in candidates:
+        if os.path.isfile(path):
+            return os.path.abspath(path)
+    return None
+
+
+def module_name(path):
+    digest = hashlib.sha1(os.path.abspath(path).encode("utf-8")).hexdigest()[:12]
+    return "ailmod_" + digest
+
+
+class Project:
+    def __init__(self, cython=False):
+        self.cython = cython
+        self.names = {}     
+        self.codes = {}    
+        self.order = []
+        self.root = os.getcwd()
+        self.py_imports = []   # AIL import 指向的 .py 绝对路径（去重）
+        self.ail_imports = []  # import 的 .ail 源文件绝对路径（不含入口）
+        self.entry_path = None
+
+    def compile_entry(self, path):
+        self.entry_path = os.path.abspath(path)
+        return self._compile(self.entry_path, apply_mode=True)
+
+    def _compile(self, path, apply_mode):
+        if path in self.names:
+            return self.names[path]
+        name = module_name(path)
+        self.names[path] = name
+        try:
+            with open(path, encoding="utf-8") as f:
+                source = f.read()
+        except OSError as exc:
+            raise CompileError(f"无法读取 {path}: {exc}")
+
+        program = compile_source(source)
+        info = analyze(program)
+
+        import_map = {}
+        for imp in info.imports:
+            resolved = resolve_import(imp.rel)
+            if resolved is None:
+                raise CompileError(
+                    f"找不到 import 文件 {imp.rel!r}（在 {path} 里）")
+            if resolved.endswith(".py"):
+                import_map[id(imp)] = {"kind": "py", "rel": imp.rel}
+                if resolved not in self.py_imports:
+                    self.py_imports.append(resolved)
+            else:
+                if resolved not in self.ail_imports:
+                    self.ail_imports.append(resolved)
+                sub = self._compile(resolved, apply_mode=False)
+                import_map[id(imp)] = {"kind": "ail", "module": sub}
+
+        emitter = Emitter(info, cython=self.cython, apply_mode=apply_mode,
+                          import_map=import_map, top_name=name)
+        self.codes[path] = emitter.generate(program)
+        self.order.append(path)
+        return name
+
+    def write(self, out_dir, ext=None):
+        os.makedirs(out_dir, exist_ok=True)
+        if ext is None:
+            ext = ".pyx" if self.cython else ".py"
+        written = []
+        for path in self.order:
+            name = self.names[path]
+            target = os.path.join(out_dir, name + ext)
+            with open(target, "w", encoding="utf-8") as f:
+                f.write(self.codes[path])
+            written.append(target)
+        return written
+
+    @property
+    def entry_name(self):
+        if self.entry_path and self.entry_path in self.names:
+            return self.names[self.entry_path]
+        return self.names[self.order[0]] if self.order else None
+
+    @property
+    def module_names(self):
+        return [self.names[p] for p in self.order]

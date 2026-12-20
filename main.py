@@ -6,7 +6,7 @@ import os
 import advanced_syntax
 import ail_import
 import nn.nn_syntax
-
+import time
 def src(text):
     tokens = tokenize(text)
     stmts = split_statements(tokens)

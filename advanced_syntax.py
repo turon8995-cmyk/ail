@@ -280,8 +280,19 @@ def _handle_decl(stmt):
         TYPE_dictionary['float'][name] = float(raw)
     elif head == "string":
         TYPE_dictionary['string'][name] = raw.strip('"')
+    elif head == "list":
+        value = literal(stmt[2:])
+        _bind_name(name, value)
     return None
-for _t in ("int", "float", "string"):
+
+
+def _bind_name(name, value):
+    for _typ, table in TYPE_dictionary.items():
+        if name in table:
+            table[name] = value
+            return
+    TYPE_dictionary['list'][name] = value
+for _t in ("int", "float", "string","list"):
     register(_t)(_handle_decl)
 @register("else")
 def handle_else(stmt):
@@ -535,7 +546,7 @@ def handle_index_assign(stmt):
     except IndexError:
         raise IndexError(f"下标越界: {name}[{index}]")
     return None
-#执行函数
+
 import attributes as pa
 
 def nearest_return(name):
@@ -662,7 +673,12 @@ def call_function(name, args):
     decorator = fn.get("decorator")
 
     if not args and len(fn["params"]) == 1:
-        value = nearest_return(name)
+        value = None
+        if decorator:
+            # @名字 / @名字@：无参调用取“名字() 的最近返回值”作参数
+            value = pa.last_return.get(decorator[1])
+        if value is None:
+            value = nearest_return(name)
         if value is None:
             raise TypeError(
                 f"{name} 需要 1 个参数，但没有可用的上一个函数返回值")
@@ -734,11 +750,12 @@ def handle_return(stmt):
     return eval_expr(stmt[1:])
 @register("@")
 def handle_decorator(stmt):
-    global pending_decorator
     if len(stmt) == 2:
-        pending_decorator = ("@", stmt[1])
+        pa.DECORATOR_STATE["pending"] = ("@", stmt[1])
     elif len(stmt) == 3 and stmt[2] == "@":
-        pending_decorator = ("@@", stmt[1])
+        pa.DECORATOR_STATE["pending"] = ("@@", stmt[1])
     else:
         raise SyntaxError(f"未知 @ 修饰: {stmt}")
     return None
+def call_list(stmt):
+    pass

@@ -4,7 +4,6 @@ from attributes import *
 from base_syntax import *
 
 from tools import *
-
 STATEMENT_HANDLERS = {}
 HANDLER_OWNERS = {}
 
