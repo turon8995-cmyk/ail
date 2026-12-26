@@ -1,3 +1,8 @@
+"""语义分析：收集函数/全局/导入/层定义，供代码生成使用。
+
+新语法里类/实例/集合块中的声明与 def 属于对应对象，不再算全局变量；
+普通语句里的声明、赋值仍按解释器语义落到全局表。
+"""
 from . import ast as A
 
 BUILTIN_TYPES = {
@@ -27,16 +32,17 @@ def merge_type(a, b):
 
 class FuncInfo:
     __slots__ = ("key", "node", "params", "decorator", "owner",
-                 "python_name", "return_type", "param_types")
+                 "python_name", "return_type", "param_types", "collection")
 
-    def __init__(self, key, node, python_name):
+    def __init__(self, key, node, python_name, owner=None, collection=None):
         self.key = key
         self.node = node
         self.params = node.params
-        self.decorator = node.decorator
-        self.owner = node.owner
+        self.decorator = getattr(node, "decorator", None)
+        self.owner = owner if owner is not None else getattr(node, "owner", None)
+        self.collection = collection if collection is not None else getattr(node, "collection", None)
         self.python_name = python_name
-        self.return_type = "none"
+        self.return_type = "any"
         self.param_types = {p: None for p in node.params}
 
 
@@ -55,13 +61,18 @@ class Info:
         self.classes = {}
         self.globals = {}
         self.typed_num = set()
-        self.decl_kinds = {}      
-        self.assigned = set()     
+        self.decl_kinds = {}
+        self.assigned = set()
         self.imports = []
-        self.needs_tracking = False
+        self.needs_tracking = True
         self.mode_index = None
         self.layer_rows = {}
+        self.layer_defs = {}
         self.all_stmts = []
+        self.has_try = False
+        self.has_main = False
+        self.hoisted = set()
+        self.func_counter = 0
 
     def func_of(self, name):
         return self.functions.get(name)
@@ -69,7 +80,6 @@ class Info:
     def is_global(self, name):
         return name in self.globals
 
-    # ---------- 类型 ----------
     def type_of(self, expr, params=None, owner=None):
         params = params or {}
         if isinstance(expr, A.Num):
@@ -81,8 +91,12 @@ class Info:
         if isinstance(expr, A.Paren):
             return self.type_of(expr.expr, params, owner)
         if isinstance(expr, A.Unary):
+            if expr.op == "not":
+                return "bool"
             return "num" if self.type_of(expr.operand, params, owner) == "num" else "any"
         if isinstance(expr, A.BinOp):
+            if expr.op in ("==", "!=", ">=", "<=", ">", "<"):
+                return "bool"
             if expr.op == "+":
                 lt = self.type_of(expr.left, params, owner)
                 rt = self.type_of(expr.right, params, owner)
@@ -91,41 +105,31 @@ class Info:
                 if lt == "num" and rt == "num":
                     return "num"
                 return "any"
-            if expr.op in ("-", "*", "/"):
-                lt = self.type_of(expr.left, params, owner)
-                rt = self.type_of(expr.right, params, owner)
-                return "num" if lt == "num" and rt == "num" else "any"
-            return "bool"
+            lt = self.type_of(expr.left, params, owner)
+            rt = self.type_of(expr.right, params, owner)
+            return "num" if lt == "num" and rt == "num" else "any"
         if isinstance(expr, A.StrConcat):
             return "str"
+        if isinstance(expr, (A.Shorthand, A.Logical)):
+            return "bool"
         if isinstance(expr, A.Name):
             name = expr.name
             if "." in name:
-                base, member = name.split(".", 1)
-                cls = self.classes.get(base)
-                if cls and member in cls.members:
-                    return _DECL_TYPE.get(cls.members[member][0], "any")
                 return "any"
             if name in params:
                 return params[name] or "any"
-            if name in self.globals:
-                return self.globals[name]
-            return "any"
+            return self.globals.get(name) or "any"
         if isinstance(expr, A.Index):
             return "any"
         if isinstance(expr, A.Call):
-            return self.call_type(expr)
-        return "any"
-
-    def call_type(self, expr):
-        name = expr.name
-        fn = self.functions.get(name)
-        if fn is not None:
-            return fn.return_type
-        if name.endswith(".init"):
-            return "inst"
-        if name in BUILTIN_TYPES:
-            return BUILTIN_TYPES[name]
+            fn = self.functions.get(expr.name)
+            if fn is not None:
+                return fn.return_type
+            if expr.name in BUILTIN_TYPES:
+                return BUILTIN_TYPES[expr.name]
+            return "any"
+        if isinstance(expr, A.AmpRef):
+            return "any"
         return "any"
 
 
@@ -137,44 +141,26 @@ def analyze(program):
     for idx, stmt in enumerate(program.stmts):
         if isinstance(stmt, A.Mode) and info.mode_index is None:
             info.mode_index = idx
+        if isinstance(stmt, A.AmpStmt) and stmt.block is not None:
+            if stmt.base == "main":
+                info.has_main = True
+                info.hoisted.add(id(stmt))
+            elif stmt.base in ("exit", "try"):
+                if stmt.base == "try":
+                    info.has_try = True
+                info.hoisted.add(id(stmt))
 
-    pending_layer = None
     for stmt in program.stmts:
-        if isinstance(stmt, A.Marker) and stmt.kind == "layer_auto":
-            pending_layer = stmt.name
-        elif isinstance(stmt, A.LayerBlock):
-            if pending_layer:
-                info.layer_rows[pending_layer] = stmt.rows
-            pending_layer = None
+        _visit(stmt, info, top=True)
 
-    for stmt in info.all_stmts:
-        _collect(stmt, info)
-
+    # 返回值/参数类型（尽量保持旧 Info 的可用性）
     for key, fn in info.functions.items():
-        fn.python_name = "fn_" + key.replace(".", "_")
+        fn.python_name = "fn_" + key.replace(".", "_").replace("#", "_")
         fn.node.python_name = fn.python_name
+        fn.return_type = _infer_return_type(fn.node, info)
 
-    for _ in range(5):
-        for stmt, owner, params in _walk_ctx(program.stmts, info):
-            _infer_stmt(stmt, info, owner, params)
-        _infer_returns(info)
-        _infer_params(program, info)
-    for stmt in info.all_stmts:
-        if isinstance(stmt, A.Decl) and stmt.kind in ("int", "float"):
-            if info.globals.get(stmt.name) == "num":
-                info.typed_num.add(stmt.name)
-    for stmt, owner, params in _walk_ctx(program.stmts, info):
-        if isinstance(stmt, A.Assign) and stmt.name in info.typed_num:
-            if info.type_of(stmt.value, params, owner) != "num":
-                info.typed_num.discard(stmt.name)
-    for stmt, owner, params in _walk_ctx(program.stmts, info):
-        if isinstance(stmt, A.For):
-            pass
-
-    for stmt in info.all_stmts:
-        for node in _exprs_of(stmt):
-            if isinstance(node, A.Call) and not node.args:
-                info.needs_tracking = True
+    # typed_num 先保守关闭，避免 Cython cdef 与运行时 getname 冲突
+    info.typed_num = set()
 
     for stmt in info.all_stmts:
         for expr in _exprs_of(stmt):
@@ -182,23 +168,148 @@ def analyze(program):
     return info
 
 
-def _mark_untypable(expr, info):
-    if isinstance(expr, A.BinOp) and expr.op == "+" \
-            and info.type_of(expr) == "str":
-        for sub in _walk_expr(expr):
-            if isinstance(sub, A.Name) and "." not in sub.name:
-                info.typed_num.discard(sub.name)
+def _new_key(info, base):
+    if base not in info.functions:
+        return base
+    info.func_counter += 1
+    return f"{base}#{info.func_counter}"
+
+
+def _add_func(info, node, owner=None, collection=None, key=None):
+    if key is None:
+        if owner:
+            key = f"{owner}.{node.name}"
+        else:
+            key = node.name
+    key = _new_key(info, key)
+    fi = FuncInfo(key, node, "fn_" + key.replace(".", "_").replace("#", "_"),
+                  owner=owner, collection=collection)
+    fi.decorator = getattr(node, "decorator", None)
+    info.functions[key] = fi
+    if owner:
+        info.classes.setdefault(owner, {})
+    return fi
+
+
+def _visit(stmt, info, top=False):
+    if stmt is None:
         return
-    if isinstance(expr, A.Call) and expr.name in ("str", "type", "repr"):
-        for arg in expr.args:
-            if isinstance(arg, A.Name) and "." not in arg.name:
-                info.typed_num.discard(arg.name)
-    for sub in _walk_expr(expr):
-        if sub is not expr and isinstance(sub, A.BinOp) and sub.op == "+" \
-                and info.type_of(sub) == "str":
-            for leaf in _walk_expr(sub):
-                if isinstance(leaf, A.Name) and "." not in leaf.name:
-                    info.typed_num.discard(leaf.name)
+    if isinstance(stmt, A.Decl):
+        info.globals[stmt.name] = merge_type(info.globals.get(stmt.name),
+                                             _DECL_TYPE.get(stmt.kind, "any"))
+        info.decl_kinds.setdefault(stmt.name, stmt.kind)
+        return
+    if isinstance(stmt, A.Assign):
+        info.globals.setdefault(stmt.name, None)
+        info.assigned.add(stmt.name)
+        return
+    if isinstance(stmt, A.For):
+        info.globals[stmt.var] = merge_type(info.globals.get(stmt.var), "num")
+        for sub in stmt.body:
+            _visit(sub, info)
+        return
+    if isinstance(stmt, A.Def):
+        _add_func(info, stmt)
+        for sub in stmt.body:
+            _visit(sub, info)
+        return
+    if isinstance(stmt, A.ClassDef):
+        _add_func(info, stmt.func, owner=stmt.cls, key=stmt.cls + "." + stmt.func.name)
+        for sub in stmt.func.body:
+            _visit(sub, info)
+        return
+    if isinstance(stmt, A.CollectionFunc):
+        _add_func(info, stmt.func, owner=stmt.collection,
+                  collection=stmt.collection, key=f"{stmt.collection}.{stmt.func.name}")
+        for sub in stmt.func.body:
+            _visit(sub, info)
+        return
+    if isinstance(stmt, A.AmpStmt):
+        if stmt.block is not None:
+            for sub in stmt.block:
+                if isinstance(sub, A.Decorator):
+                    continue
+                if isinstance(sub, A.Decl):
+                    # 块成员：属于类/实例/集合，不是全局
+                    continue
+                if isinstance(sub, A.Def):
+                    _add_func(info, sub, owner=stmt.base,
+                              collection=stmt.collection,
+                              key=f"{stmt.base}.{sub.name}")
+                    for x in sub.body:
+                        _visit(x, info)
+                    continue
+                if isinstance(sub, A.Case):
+                    for x in sub.body:
+                        _visit(x, info)
+                    continue
+                _visit(sub, info)
+        return
+    if isinstance(stmt, A.If):
+        for sub in stmt.then:
+            _visit(sub, info)
+        for sub in (stmt.otherwise or []):
+            _visit(sub, info)
+        return
+    if isinstance(stmt, (A.While,)):
+        for sub in stmt.body:
+            _visit(sub, info)
+        return
+    if isinstance(stmt, A.Import):
+        info.imports.append(stmt)
+        return
+    if isinstance(stmt, A.LayerDef):
+        info.layer_rows[stmt.name] = stmt.rows
+        info.layer_defs[stmt.name] = stmt.rows
+        return
+    if isinstance(stmt, A.Case):
+        for sub in stmt.body:
+            _visit(sub, info)
+        return
+
+
+def _infer_return_type(node, info):
+    ret = None
+    for stmt in _walk([node]):
+        if isinstance(stmt, A.Return):
+            t = "none" if stmt.value is None else info.type_of(stmt.value)
+            ret = merge_type(ret, t)
+    return ret or "any"
+
+
+def _mark_untypable(expr, info):
+    pass
+
+
+def _walk(stmts):
+    for stmt in stmts:
+        yield stmt
+        if isinstance(stmt, A.If):
+            yield from _walk(stmt.then)
+            if stmt.otherwise:
+                yield from _walk(stmt.otherwise)
+        elif isinstance(stmt, A.While):
+            yield from _walk(stmt.body)
+        elif isinstance(stmt, A.For):
+            yield from _walk(stmt.body)
+        elif isinstance(stmt, A.Def):
+            yield from _walk(stmt.body)
+        elif isinstance(stmt, A.ClassDef):
+            yield from _walk(stmt.func.body)
+        elif isinstance(stmt, A.CollectionFunc):
+            yield from _walk(stmt.func.body)
+        elif isinstance(stmt, A.AmpStmt) and stmt.block:
+            for sub in stmt.block:
+                if isinstance(sub, A.Def):
+                    yield sub
+                    yield from _walk(sub.body)
+                elif isinstance(sub, A.Case):
+                    yield sub
+                    yield from _walk(sub.body)
+                elif not isinstance(sub, (A.Decl, A.Decorator)):
+                    yield from _walk([sub])
+        elif isinstance(stmt, A.Case):
+            yield from _walk(stmt.body)
 
 
 def _walk_expr(expr):
@@ -222,121 +333,19 @@ def _walk_expr(expr):
     elif isinstance(expr, A.ListLit):
         for item in expr.items:
             yield from _walk_expr(item)
-
-
-def _collect(stmt, info):
-    if isinstance(stmt, A.Decl):
-        info.globals[stmt.name] = merge_type(info.globals.get(stmt.name),
-                                             _DECL_TYPE.get(stmt.kind, "any"))
-        info.decl_kinds.setdefault(stmt.name, stmt.kind)
-    elif isinstance(stmt, A.Assign):
-        info.globals.setdefault(stmt.name, None)
-        info.assigned.add(stmt.name)
-    elif isinstance(stmt, A.For):
-        info.globals[stmt.var] = merge_type(info.globals.get(stmt.var), "num")
-    elif isinstance(stmt, A.Def):
-        key = (stmt.owner + "." + stmt.name) if stmt.owner else stmt.name
-        info.functions[key] = FuncInfo(
-            key, stmt, "fn_" + key.replace(".", "_"))
-        if stmt.owner:
-            info.classes.setdefault(stmt.owner, ClassInfo(stmt.owner))
-            info.classes[stmt.owner].funcs[stmt.name] = info.functions[key]
-    elif isinstance(stmt, A.ClassDef):
-        info.classes.setdefault(stmt.cls, ClassInfo(stmt.cls))
-        key = stmt.cls + "." + stmt.func.name
-        info.functions[key] = FuncInfo(
-            key, stmt.func, "fn_" + key.replace(".", "_"))
-        info.classes[stmt.cls].funcs[stmt.func.name] = info.functions[key]
-    elif isinstance(stmt, A.ClassMember):
-        cls = info.classes.setdefault(stmt.cls, ClassInfo(stmt.cls))
-        cls.members[stmt.member] = (stmt.kind, stmt.value)
-    elif isinstance(stmt, A.Import):
-        info.imports.append(stmt)
-
-
-def _infer_stmt(stmt, info, owner, params):
-    if isinstance(stmt, A.Decl):
-        info.globals[stmt.name] = merge_type(info.globals.get(stmt.name),
-                                             _DECL_TYPE.get(stmt.kind, "any"))
-    elif isinstance(stmt, A.Assign):
-        t = info.type_of(stmt.value, params, owner)
-        info.globals[stmt.name] = merge_type(info.globals.get(stmt.name), t)
-    elif isinstance(stmt, A.For):
-        info.globals[stmt.var] = merge_type(info.globals.get(stmt.var), "num")
-
-
-def _infer_returns(info):
-    for key, fn in info.functions.items():
-        ret = None
-        for stmt, owner, params in _walk_ctx(fn.node.body, info,
-                                             owner=key,
-                                             params=fn.param_types):
-            if isinstance(stmt, A.Return):
-                t = "none" if stmt.value is None else info.type_of(
-                    stmt.value, params, owner)
-                ret = merge_type(ret, t)
-        fn.return_type = ret or "none"
-
-
-def _infer_params(program, info):
-    for stmt, owner, params in _walk_ctx(program.stmts, info):
-        for node in _exprs_of(stmt):
-            if not isinstance(node, A.Call):
-                continue
-            fn = info.functions.get(node.name)
-            if fn is None or not fn.params:
-                continue
-            for i, p in enumerate(fn.params):
-                if i >= len(node.args):
-                    continue
-                arg = node.args[i]
-                if (isinstance(arg, A.Name) and "." not in arg.name
-                        and arg.name not in params
-                        and arg.name not in info.globals):
-                    t = "str"
-                else:
-                    t = info.type_of(arg, params, owner)
-                fn.param_types[p] = merge_type(fn.param_types[p], t)
-
-
-# ---------------- 遍历 ----------------
-def _walk(stmts):
-    for stmt in stmts:
-        yield stmt
-        if isinstance(stmt, A.If):
-            yield from _walk(stmt.then)
-            if stmt.otherwise:
-                yield from _walk(stmt.otherwise)
-        elif isinstance(stmt, A.While):
-            yield from _walk(stmt.body)
-        elif isinstance(stmt, A.For):
-            yield from _walk(stmt.body)
-        elif isinstance(stmt, A.Def):
-            yield from _walk(stmt.body)
-        elif isinstance(stmt, A.ClassDef):
-            yield from _walk(stmt.func.body)
-
-
-def _walk_ctx(stmts, info, owner=None, params=None):
-    params = params or {}
-    for stmt in stmts:
-        yield stmt, owner, params
-        if isinstance(stmt, A.If):
-            yield from _walk_ctx(stmt.then, info, owner, params)
-            if stmt.otherwise:
-                yield from _walk_ctx(stmt.otherwise, info, owner, params)
-        elif isinstance(stmt, (A.While, A.For)):
-            yield from _walk_ctx(stmt.body, info, owner, params)
-        elif isinstance(stmt, A.Def):
-            key = (owner + "." + stmt.name) if owner else stmt.name
-            fi = info.functions.get(key)
-            yield from _walk_ctx(stmt.body, info, key,
-                                 fi.param_types if fi else {})
-        elif isinstance(stmt, A.ClassDef):
-            key = stmt.cls + "." + stmt.func.name
-            fi = info.functions.get(key)
-            yield from _walk_ctx(stmt.func.body, info, key,
-                                 fi.param_types if fi else {})
+    elif isinstance(expr, A.Logical):
+        yield from _walk_expr(expr.left)
+        yield from _walk_expr(expr.right)
+    elif isinstance(expr, A.Shorthand):
+        yield from _walk_expr(expr.left)
+        for opt in expr.options:
+            yield from _walk_expr(opt)
+    elif isinstance(expr, A.AmpRef):
+        for a in (expr.call_args or []):
+            yield from _walk_expr(a)
+        for _, args in (expr.methods or []):
+            for a in (args or []):
+                yield from _walk_expr(a)
 
 
 def _exprs_of(stmt):
@@ -349,11 +358,7 @@ def _exprs_of(stmt):
     elif isinstance(stmt, A.IndexAssign):
         yield stmt.index
         yield stmt.value
-    elif isinstance(stmt, A.ClassMember):
-        yield stmt.value
-    elif isinstance(stmt, A.If):
-        yield stmt.cond
-    elif isinstance(stmt, A.While):
+    elif isinstance(stmt, (A.If, A.While)):
         yield stmt.cond
     elif isinstance(stmt, A.For):
         yield stmt.start
@@ -372,6 +377,26 @@ def _exprs_of(stmt):
         yield from stmt.exprs
     elif isinstance(stmt, A.Save):
         yield stmt.value
+    elif isinstance(stmt, A.BoolDecl):
+        yield stmt.expr
+    elif isinstance(stmt, A.CollectionMember):
+        yield stmt.value
+    elif isinstance(stmt, A.SignalStmt):
+        yield from stmt.args
+    elif isinstance(stmt, A.AmpStmt):
+        for a in (stmt.call_args or []):
+            yield a
+        for _, args in (stmt.methods or []):
+            for a in (args or []):
+                yield a
+        if stmt.block:
+            for sub in stmt.block:
+                yield from _exprs_of(sub)
+        if stmt.specs:
+            for spec in stmt.specs:
+                d = spec.get("default")
+                if isinstance(d, tuple) and d and d[0] == "expr":
+                    yield d[1]
 
 
 def iter_calls(program):

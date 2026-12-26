@@ -3,6 +3,7 @@ import os
 import attributes as pa
 from runtime import register
 from py_import import import_python, resolve
+from ail_errors import err
 
 
 def src_file(path):
@@ -72,7 +73,7 @@ def bind_target(target, value):
 def apply_import(rel, namespace, attribute):
     path = resolve(rel)
     if path is None:
-        raise FileNotFoundError(f"找不到文件: {rel}")
+        raise FileNotFoundError(err("E004", path=rel))
 
     if path.endswith(".py"):
         import_python(rel, namespace)
@@ -102,10 +103,10 @@ def apply_import(rel, namespace, attribute):
 
 def parse_import(stmt):
     if len(stmt) < 2:
-        raise SyntaxError(f"import 格式错误: {stmt}")
+        raise SyntaxError(err("E056", stmt=stmt))
     raw = stmt[1]
     if not (raw.startswith('"') and raw.endswith('"')):
-        raise SyntaxError(f"import 路径要用字符串: {stmt}")
+        raise SyntaxError(err("E057", stmt=stmt))
     rel = raw[1:-1]
     namespace = None
     attribute = False
@@ -113,14 +114,14 @@ def parse_import(stmt):
     while i < len(stmt):
         if stmt[i] == "as":
             if i + 1 >= len(stmt):
-                raise SyntaxError(f"import as 缺少名字: {stmt}")
+                raise SyntaxError(err("E058", stmt=stmt))
             namespace = stmt[i + 1]
             i += 2
         elif stmt[i] == "with" and i + 1 < len(stmt) and stmt[i + 1] == "attribute":
             attribute = True
             i += 2
         else:
-            raise SyntaxError(f"import 未知修饰: {stmt}")
+            raise SyntaxError(err("E059", stmt=stmt))
     return rel, namespace, attribute
 
 

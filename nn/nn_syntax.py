@@ -1,18 +1,19 @@
 import re
 import sys
 from attributes import *
-from base_syntax import merge_dotted, split_statements,split_args
+from base_syntax import merge_dotted, split_statements, split_args, is_ident
 from tools import *
 from runtime import register, execute
 from advanced_syntax import *
 from nn.nn_state import *
+from ail_errors import err
 @register("&")
 def handle_marker(stmt):
     kind = stmt[1] if len(stmt) > 1 else None
 
     if kind == "layer_auto":
         if len(stmt) < 3:
-            raise SyntaxError(f"&layer_auto 缺少名字: {stmt}")
+            raise SyntaxError(err("E074", stmt=stmt))
         LAYER_STATE["pending_name"] = stmt[2]
         return None
 
@@ -24,20 +25,20 @@ def handle_marker(stmt):
         TRAIN_STATE["pending_finish"] = True
         return None
 
-    raise SyntaxError(f"未知 & 标记: {stmt}")
+    raise SyntaxError(err("E075", stmt=stmt))
 @register("{")
 @register("layer_auto")
 def handle_layer_block(stmt):
     name = LAYER_STATE["pending_name"]
     if name is None:
-        raise SyntaxError(f"layer_auto 块缺少 &layer_auto 标记: {stmt}")
+        raise SyntaxError(err("E076", stmt=stmt))
 
     if stmt[0] == "{":
         body = stmt[1:-1]
     else:
         body = stmt[2:-1]
     if not body:
-        raise SyntaxError(f"layer_auto 缺少 body: {stmt}")
+        raise SyntaxError(err("E077", stmt=stmt))
 
     rows = []
     i = 0
@@ -67,7 +68,29 @@ def real_save(path):
     print(f"[save] {path}")
 @register("train")
 def handle_train(stmt):
+    # 新语法：train layer x{1,4,6,1} → 相邻两项成层 (1,4)(4,6)(6,1)
+    if len(stmt) >= 2 and stmt[1] == "layer":
+        if len(stmt) < 4 or not is_ident(stmt[2]):
+            raise SyntaxError(err("E075", stmt=stmt))
+        name = stmt[2]
+        try:
+            brace = stmt.index("{", 3)
+            close = find_matching(stmt, brace, "{", "}")
+        except Exception:
+            raise SyntaxError(err("E076", stmt=stmt))
+        body = [t for t in stmt[brace + 1:close] if t != ","]
+        nums = []
+        try:
+            nums = [int(float(t)) for t in body]
+        except ValueError:
+            raise SyntaxError(err("E077", stmt=stmt))
+        if len(nums) < 2:
+            raise SyntaxError(err("E077", stmt=stmt))
+        rows = [(nums[i], nums[i + 1]) for i in range(len(nums) - 1)]
+        LAYER_dictionary[name] = rows
+        LAYER_STATE["pending_name"] = None
+        return None
     if len(stmt) < 3:
-        raise SyntaxError(f"格式错误: {stmt}")
+        raise SyntaxError(err("E033", stmt=stmt))
     name, raw = stmt[1], stmt[2]
     TYPE_dictionary['train'][name] = raw

@@ -1,25 +1,27 @@
 # 关键字
 KEYWORDS = {"&", "return", "def", "len", "while", "if", "for", "break", "@",
             "print", "input", "mode", "int", "float", "string", "train",
-            "layer_auto", "import", "as","list"}
+            "layer_auto", "layer", "import", "as", "list", "bool", "signal",
+            "with", "get", "new", "run", "id", "case", "callback", "exit",
+            "main", "try", "and", "or", "not"}
 
 # 训练相关标记
 TRAIN_KEY = {"train_finish", "layer_auto"}
 
 # 类型字
-TYPE_KEY = {"int", "float", "train", "string", "list", "dictionary"}
+TYPE_KEY = {"int", "float", "train", "string", "list", "dictionary", "bool"}
 
 # 语句开头
 STMT_STARTERS = {"return", "def", "len", "while", "if", "for", "break",
                  "print", "input", "int", "float", "string", "train", "mode",
-                 "layer_auto", "import", "list"}
+                 "layer_auto", "import", "list", "bool", "signal", "case"}
 
 # 符号开头
 KEY_SYMBOL = {"&", "@"}
 
 # 全局状态
 FUNCTION_dictionary = {}
-TYPE_dictionary = {"int": {}, "float": {}, "string": {}, "train": {}, "list": {}}
+TYPE_dictionary = {"int": {}, "float": {}, "string": {}, "train": {}, "list": {}, "bool": {}}
 CLASS_dictionary = {}
 CALL_STACK = []
 last_return = {}

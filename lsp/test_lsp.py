@@ -1,0 +1,185 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""ail_lsp.py 的最小协议自测：启动服务、initialize、didOpen、completion。"""
+import json
+import os
+import subprocess
+import sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SERVER = os.path.join(ROOT, "lsp", "ail_lsp.py")
+
+
+class Client:
+    def __init__(self):
+        self.proc = subprocess.Popen(
+            [sys.executable, SERVER, "--stdio"],
+            cwd=ROOT,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        self.next_id = 1
+
+    def send(self, obj):
+        data = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self.proc.stdin.write(b"Content-Length: " + str(len(data)).encode() + b"\r\n\r\n" + data)
+        self.proc.stdin.flush()
+
+    def read(self):
+        headers = {}
+        while True:
+            line = self.proc.stdout.readline()
+            if not line:
+                raise RuntimeError("server closed")
+            if line in (b"\r\n", b"\n"):
+                break
+            k, _, v = line.decode().partition(":")
+            headers[k.strip().lower()] = v.strip()
+        n = int(headers["content-length"])
+        return json.loads(self.proc.stdout.read(n).decode("utf-8"))
+
+    def request(self, method, params):
+        mid = self.next_id
+        self.next_id += 1
+        self.send({"jsonrpc": "2.0", "id": mid, "method": method, "params": params})
+        while True:
+            msg = self.read()
+            if msg.get("id") == mid:
+                return msg
+
+    def notify(self, method, params):
+        self.send({"jsonrpc": "2.0", "method": method, "params": params})
+
+    def close(self):
+        try:
+            self.request("shutdown", {})
+            self.notify("exit", {})
+        except Exception:
+            pass
+        try:
+            self.proc.terminate()
+        except Exception:
+            pass
+
+
+def utf16_len(s):
+    return len(s.encode("utf-16-le")) // 2
+
+
+def check(c, uri, doc, line, char, expect, forbid=()):
+    c.notify("textDocument/didOpen", {"textDocument": {
+        "uri": uri, "languageId": "ail", "version": 1, "text": doc}})
+    resp = c.request("textDocument/completion", {"textDocument": {"uri": uri},
+                                                 "position": {"line": line, "character": char}})
+    assert "result" in resp, resp
+    labels = [it["label"] for it in resp["result"]["items"]]
+    for label in expect:
+        assert label in labels, "missing %r; got %r" % (label, labels)
+    for label in forbid:
+        assert label not in labels, "unexpected %r; got %r" % (label, labels)
+    return labels
+
+
+def line_col(lines, needle, after_len=None):
+    """找包含 needle 的行，光标在 after_len 字符后（默认 needle 结尾），返回 UTF-16 列。"""
+    for i, line in enumerate(lines):
+        if needle in line:
+            prefix = line[:line.index(needle) + (len(needle) if after_len is None else after_len)]
+            return i, utf16_len(prefix)
+    raise AssertionError("line not found: %r" % needle)
+
+
+def main():
+    c = Client()
+    try:
+        init = c.request("initialize", {
+            "rootUri": None, "capabilities": {},
+            "workspaceFolders": [{"uri": "file:///" + ROOT.replace("\\", "/"), "name": "ail"}],
+        })
+        assert "completionProvider" in init["result"]["capabilities"], init
+        c.notify("initialized", {})
+
+        doc = """X: int a 1
+X: def f(n) { return n }
+X:&test_1.with(test_2).new(w, X:a) {
+    string name "hi"
+    float score 1.5
+    def run(v) { return v }
+    def show() { return name }
+}
+&test_2 {
+    int tes 9
+    def twice() { return tes }
+}
+l.get(&test_2)
+print(X.a)
+print(l.tes)
+print(1)
+&main { print("m") }
+X: int a 1
+train layer ly{1,4}
+>f
+def deco(a) { return a }
+"""
+        lines = doc.splitlines()
+        uri = "file:///test_doc.ail"
+
+        # 按字符定位
+        def at(needle, offset_in_needle_end=None, absolute=None):
+            for i, line in enumerate(lines):
+                if needle in line:
+                    idx = line.index(needle)
+                    if absolute is not None:
+                        prefix = line[:absolute]
+                    else:
+                        prefix = line[:idx + len(needle) + (offset_in_needle_end or 0)]
+                    return i, utf16_len(prefix)
+            raise AssertionError(needle)
+
+        # print(X.a) 中，光标在 X. 之后
+        i, ch = at("print(X.a)", absolute=8)
+        labels = check(c, uri, doc, i, ch, ["a", "f"], ["tes"])
+
+        # 变量 -> 类 l.，光标在 l. 之后
+        i, ch = at("print(l.tes)", absolute=len("print(l."))
+        labels = check(c, uri, doc, i, ch, ["tes", "twice", "run"], ["a"])
+
+        # 通用前缀 pri
+        i, ch = at("print(1)", absolute=len("pri"))
+        labels = check(c, uri, doc, i, ch, ["print"], ["tes"])
+
+        # & 后类名/内置类
+        i, ch = at("&main {", absolute=1)
+        labels = check(c, uri, doc, i, ch, ["main", "exit", "try", "test_1", "test_2"])
+
+        # X: 后集合上下文
+        i, ch = at("X: int a 1", absolute=len("X: "))
+        labels = check(c, uri, doc, i, ch, ["int", "float", "a", "f"], ["tes"])
+
+        # train 后 layer
+        i, ch = at("train layer ly", absolute=len("train "))
+        labels = check(c, uri, doc, i, ch, ["layer"])
+
+        # > 装饰器后函数名
+        i, ch = at(">f", absolute=1)
+        labels = check(c, uri, doc, i, ch, ["deco"])
+
+        # UTF-16 偏移（同一个行内有 emoji，需要按 UTF-16 列计算）
+        doc2 = doc.replace("print(1)", 'print("😀") X.a')
+        lines2 = doc2.splitlines()
+        i, ch = None, None
+        for j, line in enumerate(lines2):
+            if "😀" in line:
+                i, ch = j, utf16_len(line[:line.index("X.") + 2])
+                break
+        assert i is not None
+        labels = check(c, uri + "2", doc2, i, ch, ["a", "f"])
+
+        print("OK: all completion checks passed")
+    finally:
+        c.close()
+
+
+if __name__ == "__main__":
+    main()

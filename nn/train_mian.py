@@ -1,6 +1,7 @@
 import numpy as np
 from nn.nn_state import *
 from nn.nn_tools import *
+from ail_errors import err
 
 _X = np.array([
     [0, 0],
@@ -130,7 +131,7 @@ def main(layer_class, train_class, need=None):
         value = get_valve_nn(train_class, name)
         if value is None:
             if name not in default_TRAIN:
-                raise KeyError(f"参数 {name} 既未在类中定义，也无默认值")
+                raise KeyError(err("E079", name=name))
             value = default_TRAIN[name]
         result[name] = value
 

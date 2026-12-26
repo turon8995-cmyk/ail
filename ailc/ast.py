@@ -61,6 +61,26 @@ class Index(Node):
     index: Node
 
 
+@dataclass
+class AmpRef(Node):
+    base: str
+    call_args: list = None     # list[Node] or None
+    methods: list = None       # [(name, list[Node]|None), ...]
+
+
+@dataclass
+class Shorthand(Node):
+    left: Node
+    options: list
+
+
+@dataclass
+class Logical(Node):
+    op: str
+    left: Node
+    right: Node
+
+
 # ---------------- 语句 ----------------
 @dataclass
 class Program(Node):
@@ -112,9 +132,11 @@ class Def(Node):
     name: str
     params: list
     body: list
-    decorator: str = None
+    decorator: object = None
     owner: str = None
     python_name: str = None
+    collection: str = None
+    sema_key: str = None
 
 
 @dataclass
@@ -206,3 +228,59 @@ class Save(Node):
 class Decorator(Node):
     name: str
     double: bool = False
+    kind: str = None
+
+
+@dataclass
+class AmpStmt(Node):
+    base: str
+    call_args: list = None       # list[Node] (or None when specs/new)
+    methods: list = None         # [(name, list[Node]|None), ...]
+    block: list = None           # list[stmt] or None
+    collection: str = None
+    specs: list = None           # parsed param-spec dicts when .new present
+    params: list = None          # exit/try parameter names
+
+
+@dataclass
+class CollectionFunc(Node):
+    collection: str
+    func: Def
+
+
+@dataclass
+class CollectionMember(Node):
+    collection: str
+    kind: str
+    member: str
+    value: Node
+
+
+@dataclass
+class LayerDef(Node):
+    name: str
+    rows: list
+
+
+@dataclass
+class BoolDecl(Node):
+    name: str
+    expr: Node
+
+
+@dataclass
+class BoolToggle(Node):
+    name: str
+
+
+@dataclass
+class SignalStmt(Node):
+    name: str
+    target: str
+    args: list
+
+
+@dataclass
+class Case(Node):
+    codes: list
+    body: list

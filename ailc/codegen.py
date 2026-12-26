@@ -1,11 +1,15 @@
+import re
+
 from . import ast as A
+from .frontend import CompileError
+from ail_errors import err
 from .sema import BUILTINS
 
 PY_LITERALS = {"True": "True", "False": "False", "None": "None"}
+CODE_RE = re.compile(r"[A-Z]+\d+")
 
 
-class CodegenError(Exception):
-    pass
+CodegenError = CompileError
 
 
 class Emitter:
@@ -19,21 +23,23 @@ class Emitter:
         self.out = []
         self.level = 0
         self.for_seq = 0
-        self.emitted_funcs = []    
+        self.helper_seq = 0
+        self.emitted_funcs = []
         self.emitted_vars = set()
-        self.emitted_class_funcs = set()
+        self.hoisted_ids = set()
 
     # ---------------- 基础 ----------------
     def line(self, text=""):
         self.out.append("    " * self.level + text)
 
     def generate(self, program):
+        self.hoisted_ids = set(getattr(self.info, "hoisted", set()) or set())
         if self.cython:
             self.line("# cython: language_level=3, boundscheck=False, wraparound=False")
         self.line("# -*- coding: utf-8 -*-")
         self.line("# 由 ailc 自动生成，请勿手改")
         self.line("import ailrt as _rt")
-        stmts = program.stmts
+        stmts = list(program.stmts)
         if self.apply_mode and self.info.mode_index is not None:
             stmts = stmts[self.info.mode_index + 1:]
         if self.cython and self.info.typed_num:
@@ -41,11 +47,53 @@ class Emitter:
             for name in sorted(self.info.typed_num):
                 self.line(f"cdef double v_{name}")
         self.line("")
-        ctx = {"params": set(), "param_types": {}, "owner": None, "in_func": False}
-        for stmt in stmts:
-            self.emit_stmt(stmt, ctx)
+        top_ctx = {"params": set(), "param_types": {}, "owner": None,
+                   "in_func": False, "body_runner": False}
+        # 1) 所有 Python 函数定义先发射（语句处只做注册）。高优先级：同模块内互调。
+        for key, fi in self.info.functions.items():
+            self.emit_fn(fi, key)
+        # 2) 顶层 &main / &exit / &try 先注册（main.py 语义）。
+        top_builtins = [s for s in stmts
+                        if isinstance(s, A.AmpStmt) and s.block is not None
+                        and s.base in ("main", "exit", "try")]
+        for stmt in top_builtins:
+            self.emit_builtin_registration(stmt, top_ctx, already_helper=True)
+        # 3) 执行顶层语句。
+        has_try = any(s.base == "try" for s in top_builtins) \
+            or getattr(self.info, "has_try", False)
+        if self.info.has_main or any(s.base == "main" for s in top_builtins):
+            self.line("_rt.run_main()")
+        else:
+            for stmt in stmts:
+                if isinstance(stmt, A.Mode):
+                    continue
+                if id(stmt) in self.hoisted_ids:
+                    continue
+                if isinstance(stmt, (A.Decorator,)):
+                    continue
+                if has_try and self._guardable(stmt):
+                    self.emit_guarded_stmt(stmt, top_ctx)
+                else:
+                    self.emit_stmt(stmt, top_ctx)
         self.emit_api()
         return "\n".join(self.out) + "\n"
+
+    def _guardable(self, stmt):
+        return not isinstance(stmt, (A.Def, A.CollectionFunc, A.Mode,
+                                     A.Decorator, A.Marker, A.LayerBlock))
+
+    def emit_guarded_stmt(self, stmt, ctx):
+        name = self.next_helper("stmt")
+        bound_vars, _ = bound_names([stmt])
+        self.line(f"def {name}():")
+        self.level += 1
+        if bound_vars:
+            self.line("global " + ", ".join("v_" + n for n in sorted(bound_vars)))
+        self.emit_stmt(stmt, ctx)
+        if not bound_vars and self.level == 1 and False:
+            pass
+        self.level -= 1
+        self.line(f"_rt.run_guarded({name})")
 
     def emit_api(self):
         self.line("")
@@ -71,16 +119,46 @@ class Emitter:
         self.line("}")
 
     # ---------------- 语句 ----------------
+    def emit_loc(self, stmt):
+        line = getattr(stmt, "line", None)
+        if line:
+            self.line(f"_rt.loc({line}, {getattr(stmt, 'col', None) or 0})")
+
+    def next_helper(self, prefix):
+        name = f"_{prefix}_{self.helper_seq}"
+        self.helper_seq += 1
+        return name
+
+    def emit_block_helper(self, stmts, ctx, prefix="body"):
+        name = self.next_helper(prefix)
+        bound_vars, _ = bound_names(stmts or [])
+        self.line(f"def {name}():")
+        self.level += 1
+        if bound_vars:
+            self.line("global " + ", ".join("v_" + n for n in sorted(bound_vars)))
+        hctx = dict(ctx)
+        hctx["body_runner"] = True
+        hctx["in_func"] = True
+        if not stmts:
+            self.line("pass")
+        for sub in stmts or []:
+            self.emit_stmt(sub, hctx)
+        self.level -= 1
+        return name
+
     def emit_stmt(self, stmt, ctx):
         if isinstance(stmt, A.Mode):
             return
+        if isinstance(stmt, A.Decorator):
+            return
+        self.emit_loc(stmt)
         if isinstance(stmt, A.Decl):
             self.line(f"v_{stmt.name} = {self.gen_decl_value(stmt, ctx)}")
             self.emitted_vars.add(stmt.name)
             return
         if isinstance(stmt, A.Assign):
-            self.line(f"v_{stmt.name} = "
-                      f"{self.gen_expr(stmt.value, ctx, root=True, allow_list=True)}")
+            value = self.gen_expr(stmt.value, ctx, root=True, allow_list=True)
+            self.line(f"_rt.assign_global({stmt.name!r}, {value}, globals())")
             self.emitted_vars.add(stmt.name)
             return
         if isinstance(stmt, A.MemberAssign):
@@ -110,60 +188,97 @@ class Emitter:
                 self.line(f"_rt.index_set({stmt.path!r}, {idx}, {value}, "
                           f"globals())")
             return
-        if isinstance(stmt, A.ClassMember):
-            if stmt.kind == "train":
-                self.line(f"_rt.train_set({stmt.cls!r}, {stmt.member!r}, "
-                          f"{stmt.value.value!r})")
-            else:
-                self.line(f"_rt.class_set({stmt.cls!r}, {stmt.member!r}, "
-                          f"{stmt.kind!r}, {self.gen_decl_value(stmt, ctx)})")
-            return
-        if isinstance(stmt, A.ClassDef):
-            key = stmt.cls + "." + stmt.func.name
-            self.emit_def(stmt.func, ctx, key,
-                          top=not ctx["in_func"])
+        if isinstance(stmt, A.CollectionFunc):
             fn = stmt.func
-            self.line(f"_rt.class_set_func({stmt.cls!r}, {fn.name!r}, "
-                      f"{fn.python_name}, {len(fn.params)}, {fn.decorator!r})")
+            self.line(f"_rt.register_collection_func({stmt.collection!r}, "
+                      f"{fn.name!r}, {fn.python_name}, {fn.params!r}, "
+                      f"{getattr(fn, 'decorator', None)!r})")
+            return
+        if isinstance(stmt, A.CollectionMember):
+            kind = stmt.kind
+            if kind == "int":
+                value = str(int(stmt.value.value))
+            elif kind == "float":
+                value = repr(float(stmt.value.value))
+            elif kind in ("string", "train"):
+                value = repr(stmt.value.value)
+            else:
+                v = stmt.value
+                if isinstance(v, A.Name) and "." not in v.name:
+                    value = f"_rt.collection_ref({v.name!r}, globals())"
+                else:
+                    value = (f"_rt.eval_safe(lambda: "
+                             f"{self.gen_expr(v, ctx, root=True)}, 0)")
+            self.line(f"_rt.add_collection_member({stmt.collection!r}, "
+                      f"{stmt.member!r}, {kind!r}, {value})")
+            if kind == "train":
+                self.line(f"_rt.train_set({stmt.collection!r}, "
+                          f"{stmt.member!r}, {value})")
+            return
+        if isinstance(stmt, A.LayerDef):
+            rows = [(int(a), int(b)) for a, b in stmt.rows]
+            self.line(f"_rt.set_layer({stmt.name!r}, {rows!r})")
+            return
+        if isinstance(stmt, A.BoolDecl):
+            self.line(f"_rt.set_bool({stmt.name!r}, "
+                      f"{self.gen_condition(stmt.expr, ctx)})")
+            return
+        if isinstance(stmt, A.BoolToggle):
+            self.line(f"_rt.toggle_bool({stmt.name!r})")
+            return
+        if isinstance(stmt, A.SignalStmt):
+            args = ", ".join(
+                f"lambda: {self.gen_expr(a, ctx, root=True)}"
+                for a in (stmt.args or []))
+            self.line(f"_rt.add_signal({stmt.name!r}, {stmt.target!r}, "
+                      f"[{args}])")
+            return
+        if isinstance(stmt, A.AmpStmt):
+            self.emit_amp_stmt(stmt, ctx)
             return
         if isinstance(stmt, A.Def):
-            self.emit_def(stmt, ctx, stmt.name,
-                          top=not ctx["in_func"])
+            py_name = stmt.python_name or stmt.name
+            self.line(f"_rt.register_func({stmt.name!r}, {py_name}, "
+                      f"{stmt.params!r}, {getattr(stmt, 'decorator', None)!r})")
             return
-        if isinstance(stmt, A.Decorator):
-            return
+        if isinstance(stmt, A.ClassMember):
+            raise CodegenError(err("E155", name="ClassMember"))
+        if isinstance(stmt, A.ClassDef):
+            raise CodegenError(err("E155", name="ClassDef"))
         if isinstance(stmt, A.Marker):
-            if stmt.kind == "layer_auto":
-                if stmt.name is None:
-                    raise CodegenError("&layer_auto 缺少名字")
-                self.line(f"_rt.set_layer({stmt.name!r}, "
-                          f"{self.layer_rows(stmt.name)})")
-            elif stmt.kind == "train_main":
-                self.line("_rt.pending_main = True")
-            elif stmt.kind == "train_finish":
-                self.line("_rt.pending_finish = True")
-            else:
-                raise CodegenError(f"未知 & 标记: {stmt.kind}")
-            return
+            raise CodegenError(err("E153", kind=stmt.kind))
         if isinstance(stmt, A.LayerBlock):
             return
         if isinstance(stmt, A.If):
-            self.line(f"if {self.gen_expr(stmt.cond, ctx, root=True)}:")
+            self.line(f"if {self.gen_condition(stmt.cond, ctx)}:")
             self.emit_block(stmt.then, ctx)
             if stmt.otherwise is not None:
                 self.line("else:")
                 self.emit_block(stmt.otherwise, ctx)
             return
         if isinstance(stmt, A.While):
-            self.line(f"while {self.gen_expr(stmt.cond, ctx, root=True)}:")
-            self.emit_block(stmt.body, ctx)
+            self.line("while True:")
+            self.level += 1
+            self.emit_loc(stmt)
+            self.line(f"if not ({self.gen_condition(stmt.cond, ctx)}):")
+            self.level += 1
+            self.line("break")
+            self.level -= 1
+            for sub in stmt.body:
+                self.emit_stmt(sub, ctx)
+            self.level -= 1
             return
         if isinstance(stmt, A.For):
             seq = self.for_seq
             self.for_seq += 1
             self.line(f"_for{seq} = int({self.gen_expr(stmt.start, ctx, root=True)})")
-            self.line(f"while _for{seq} < int({self.gen_expr(stmt.end, ctx, root=True)}):")
+            self.line("while True:")
             self.level += 1
+            self.emit_loc(stmt)
+            self.line(f"if not (_for{seq} < int({self.gen_expr(stmt.end, ctx, root=True)})):")
+            self.level += 1
+            self.line("break")
+            self.level -= 1
             self.line(f"v_{stmt.var} = float(_for{seq})")
             for sub in stmt.body:
                 self.emit_stmt(sub, ctx)
@@ -191,7 +306,7 @@ class Emitter:
                 src = "_rt.invalid_input()"
             else:
                 src = self.gen_expr(stmt.value, ctx, root=True)
-            if ctx["in_func"]:
+            if ctx.get("in_func"):
                 self.line(f"return {src}")
             else:
                 self.line(src)
@@ -201,12 +316,14 @@ class Emitter:
             return
         if isinstance(stmt, A.ExprStmt):
             if not isinstance(stmt.expr, A.Call):
-                raise CodegenError("调用语句解析失败")
-            self.line(self.gen_call(stmt.expr, ctx, statement=True))
+                raise CodegenError(err("E154"))
+            self.emit_call_stmt(stmt.expr, ctx)
             return
         if isinstance(stmt, A.ExprSeq):
             for expr in stmt.exprs:
-                self.line(self.gen_call(expr, ctx, statement=True))
+                if not isinstance(expr, A.Call):
+                    raise CodegenError(err("E154"))
+                self.emit_call_stmt(expr, ctx)
             return
         if isinstance(stmt, A.Import):
             self.emit_import(stmt)
@@ -214,7 +331,18 @@ class Emitter:
         if isinstance(stmt, A.Save):
             self.line(f"_rt.save(_rt.path_str({self.gen_expr(stmt.value, ctx)}))")
             return
-        raise CodegenError(f"未处理的语句: {type(stmt).__name__}")
+        raise CodegenError(err("E155", name=type(stmt).__name__))
+
+    def emit_call_stmt(self, node, ctx):
+        call = self.gen_call(node, ctx, statement=True)
+        if ctx.get("body_runner"):
+            self.line(f"_r = {call}")
+            self.line("if _r is not None:")
+            self.level += 1
+            self.line("return _r")
+            self.level -= 1
+        else:
+            self.line(call)
 
     def emit_block(self, stmts, ctx):
         self.level += 1
@@ -227,48 +355,182 @@ class Emitter:
     def emit_import(self, stmt):
         entry = self.import_map.get(id(stmt))
         if entry is None:
-            raise CodegenError(f"import 未解析: {stmt.rel}")
+            raise CodegenError(err("E156", rel=stmt.rel))
         if entry["kind"] == "ail":
             self.line(f"_rt.import_ail({entry['module']!r}, "
                       f"{stmt.namespace!r}, {stmt.attribute!r})")
+        elif entry["kind"] == "py":
+            self.line(f"_rt.import_python({stmt.rel!r}, "
+                      f"{stmt.namespace!r}, {stmt.attribute!r})")
         else:
-            self.line(f"_rt.import_python({stmt.rel!r}, {stmt.namespace!r})")
+            self.line(f"_rt.import_ail_missing({stmt.rel!r}, "
+                      f"{stmt.namespace!r}, {stmt.attribute!r})")
 
     def layer_rows(self, name):
         rows = getattr(self.info, "layer_rows", {}).get(name, [])
         return f"{[(int(a), int(b)) for a, b in rows]!r}"
 
+    # ---------------- & 语句 ----------------
+    def emit_amp_stmt(self, stmt, ctx):
+        base = stmt.base
+        if base in ("main", "exit", "try"):
+            if base == "main":
+                if stmt.block is None:
+                    return
+                self.emit_builtin_registration(stmt, ctx)
+                return
+            if base == "try" and stmt.block is None:
+                raise CodegenError(err("E007", stmt="&try"))
+            if base == "exit" and stmt.block is None:
+                run_args = None
+                has_run = False
+                for m, a in (stmt.methods or []):
+                    if m == "run":
+                        has_run = True
+                        run_args = a
+                        break
+                if has_run:
+                    args = run_args or []
+                elif stmt.call_args is not None:
+                    args = stmt.call_args
+                else:
+                    args = None
+                if args is not None:
+                    src = ", ".join(self.gen_expr(a, ctx, root=True) for a in args)
+                    self.line(f"_rt.run_exit_statement([{src}])")
+                return
+            if base == "exit":
+                self.emit_builtin_registration(stmt, ctx)
+                return
+            if base == "try":
+                self.emit_builtin_registration(stmt, ctx)
+                return
+        if stmt.specs is not None:
+            # class definition: &cls.new(spec...)[.with(parent)] { ... }
+            specs_src = self.gen_specs(stmt.specs, ctx)
+            parent_src = "None"
+            for m, a in (stmt.methods or []):
+                if m == "with" and a:
+                    parent_src = self.gen_expr(a[0], ctx, root=True)
+                    break
+            desc_src = self.build_desc(stmt.block, ctx) if stmt.block is not None else "None"
+            self.line(f"_rt.define_class_chain({stmt.base!r}, {stmt.collection!r}, "
+                      f"{specs_src}, {parent_src}, {desc_src}, globals())")
+            return
+        call_args_src = self.gen_args_list(stmt.call_args, ctx)
+        methods_src = self.gen_methods(stmt.methods, ctx)
+        desc_src = self.build_desc(stmt.block, ctx) if stmt.block is not None else "None"
+        self.line(f"_rt.amp_instance({stmt.base!r}, {stmt.collection!r}, "
+                  f"{call_args_src}, {methods_src}, {desc_src}, globals())")
+
+    def emit_builtin_registration(self, stmt, ctx, already_helper=False):
+        base = stmt.base
+        if base == "main":
+            name = self.emit_block_helper(stmt.block, ctx, "main")
+            self.line(f"_rt.register_main({name})")
+            return
+        if base == "exit":
+            name = self.emit_block_helper(stmt.block, ctx, "exit")
+            params = list(stmt.params or [])
+            self.line(f"_rt.register_exit({params!r}, {name})")
+            return
+        if base == "try":
+            param = (stmt.params[0] if stmt.params else "e")
+            cases = []
+            for case in (stmt.block or []):
+                if isinstance(case, A.Decorator):
+                    continue
+                if not isinstance(case, A.Case):
+                    raise CodegenError(err("E124"))
+                codes = [str(c) for c in (case.codes or [])
+                         if CODE_RE.fullmatch(str(c))]
+                h = self.emit_block_helper(case.body, ctx, "trycase")
+                cases.append(f"({codes!r}, {h})")
+            self.line(f"_rt.register_try({param!r}, [{', '.join(cases)}])")
+            return
+
+    def gen_specs(self, specs, ctx):
+        parts = []
+        for spec in specs or []:
+            if spec.get("all"):
+                parts.append(f"{{'all': {spec['all']!r}}}")
+                continue
+            default = spec.get("default")
+            if default is None:
+                d = "None"
+            elif isinstance(default, tuple):
+                if default and default[0] == "expr":
+                    d = f"('expr', lambda: {self.gen_expr(default[1], ctx, root=True)})"
+                else:
+                    d = repr(default)
+            else:
+                d = repr(default)
+            parts.append(f"{{'name': {spec.get('name')!r}, 'default': {d}}}")
+        return "[" + ", ".join(parts) + "]"
+
+    def gen_args_list(self, args, ctx):
+        if args is None:
+            return "None"
+        return "[" + ", ".join(
+            self.gen_expr(a, ctx, root=True) for a in args) + "]"
+
+    def gen_methods(self, methods, ctx):
+        parts = []
+        for name, args in (methods or []):
+            parts.append(f"({name!r}, {self.gen_args_list(args, ctx)})")
+        return "[" + ", ".join(parts) + "]"
+
+    def build_desc(self, block, ctx):
+        members = []
+        funcs = []
+        body = []
+        for stmt in (block or []):
+            if isinstance(stmt, A.Decorator):
+                continue
+            if isinstance(stmt, A.Decl):
+                members.append((stmt.kind, stmt.name, self.gen_decl_value(stmt, ctx)))
+            elif isinstance(stmt, A.Def):
+                funcs.append((stmt.name, stmt.python_name or stmt.name,
+                              list(stmt.params), getattr(stmt, "decorator", None)))
+            else:
+                body.append(stmt)
+        body_src = "None"
+        if body:
+            body_src = self.emit_block_helper(body, ctx, "body")
+        m_src = "[" + ", ".join(
+            f"({k!r}, {n!r}, {v})" for k, n, v in members) + "]"
+        f_src = "[" + ", ".join(
+            f"({n!r}, {p}, {ps!r}, {d!r})" for n, p, ps, d in funcs) + "]"
+        return (f"{{'members': {m_src}, 'funcs': {f_src}, "
+                f"'body': {body_src}}}")
+
     # ---------------- 函数 ----------------
-    def emit_def(self, fn, ctx, key, top=False):
-        bound_vars, bound_funcs = bound_names(fn.body)
+    def emit_fn(self, fi, key):
+        fn = fi.node
+        bound_vars, _ = bound_names(fn.body)
         params = ["_p_" + p for p in fn.params]
         self.line(f"def {fn.python_name}({', '.join(params)}):")
         self.level += 1
         decls = [f"v_{n}" for n in sorted(bound_vars)]
-        fdecls = ["fn_" + n for n in sorted(bound_funcs)]
-        if decls or fdecls:
-            self.line("global " + ", ".join(decls + fdecls))
-        fi = self.info.functions.get(key)
+        if decls:
+            self.line("global " + ", ".join(decls))
         ctx = {"params": set(fn.params),
                "param_types": dict(fi.param_types) if fi else {},
                "owner": key,
-               "in_func": True}
+               "in_func": True,
+               "body_runner": False}
         if not fn.body:
             self.line("pass")
         for sub in fn.body:
             self.emit_stmt(sub, ctx)
         self.level -= 1
-        if top:
-            self.emitted_funcs.append(
-                (key, fn.python_name, len(fn.params), fn.decorator))
+        deco = getattr(fn, "decorator", None) or fi.decorator
+        self.emitted_funcs.append((key, fn.python_name, len(fn.params), deco))
 
     # ---------------- 表达式 ----------------
     def gen_decl_value(self, stmt, ctx):
         value = stmt.value
-        if isinstance(stmt, A.Decl):
-            kind = stmt.kind
-        else:
-            kind = stmt.kind
+        kind = stmt.kind
         if kind == "int":
             return str(int(value.value))
         if kind == "float":
@@ -279,7 +541,21 @@ class Emitter:
             return self.gen_expr(value, ctx, root=True, allow_list=True)
         if kind == "train":
             return repr(value.value)
-        raise CodegenError(f"未知声明类型: {kind}")
+        raise CodegenError(err("E157", kind=kind))
+
+    def gen_condition(self, node, ctx):
+        if isinstance(node, A.Logical):
+            left = self.gen_condition(node.left, ctx)
+            right = self.gen_condition(node.right, ctx)
+            op = "and" if node.op == "and" else "or"
+            return f"({left} {op} {right})"
+        if isinstance(node, A.Unary) and node.op == "not":
+            return f"(not {self.gen_condition(node.operand, ctx)})"
+        if isinstance(node, A.Shorthand):
+            left = self.gen_expr(node.left, ctx, root=False)
+            opts = ", ".join(self.gen_expr(o, ctx, root=False) for o in node.options)
+            return f"_rt.shorthand({left}, [{opts}])"
+        return f"_rt.truth({self.gen_expr(node, ctx, root=True)})"
 
     def gen_expr(self, node, ctx, root=False, allow_list=False):
         if isinstance(node, A.Num):
@@ -299,6 +575,8 @@ class Emitter:
         if isinstance(node, A.Paren):
             return "(" + self.gen_expr(node.expr, ctx) + ")"
         if isinstance(node, A.Unary):
+            if node.op == "not":
+                return f"(not {self.gen_condition(node.operand, ctx)})"
             if not root or not isinstance(node.operand, (A.Num, A.Str, A.Name)):
                 return "_rt.invalid_unary_minus()"
             operand = self.gen_expr(node.operand, ctx)
@@ -307,6 +585,12 @@ class Emitter:
                     and self.may_be_int(node.operand, ctx):
                 return f"_rt.numify({expr})"
             return expr
+        if isinstance(node, A.Shorthand):
+            left = self.gen_expr(node.left, ctx, root=False)
+            opts = ", ".join(self.gen_expr(o, ctx, root=False) for o in node.options)
+            return f"_rt.shorthand({left}, [{opts}])"
+        if isinstance(node, A.Logical):
+            return self.gen_condition(node, ctx)
         if isinstance(node, A.BinOp):
             return self.gen_binop(node, ctx)
         if isinstance(node, A.StrConcat):
@@ -316,13 +600,24 @@ class Emitter:
         if isinstance(node, A.Index):
             return f"_rt.index({self.gen_expr(node.obj, ctx)}, " \
                    f"{self.gen_expr(node.index, ctx, root=True)})"
-        raise CodegenError(f"未处理的表达式: {type(node).__name__}")
+        if isinstance(node, A.AmpRef):
+            call_args_src = self.gen_args_list(node.call_args, ctx)
+            methods_src = self.gen_methods(node.methods, ctx)
+            return (f"_rt.amp_expr({node.base!r}, {call_args_src}, "
+                    f"{methods_src}, globals())")
+        raise CodegenError(err("E158", name=type(node).__name__))
 
     def gen_binop(self, node, ctx):
         op = node.op
+        if op in ("==", "!=", ">=", "<=", ">", "<"):
+            left = self.gen_expr(node.left, ctx)
+            right = self.gen_expr(node.right, ctx)
+            return f"_rt.compare({op!r}, {left}, {right})"
         t = self.info.type_of(node, ctx["param_types"], ctx["owner"])
         left = self.gen_expr(node.left, ctx)
         right = self.gen_expr(node.right, ctx)
+        if op == "/":
+            return f"_rt.div({left}, {right})"
         if op == "+":
             if t == "str":
                 return self.gen_concat_parts(flatten_add(node), ctx)
@@ -337,20 +632,20 @@ class Emitter:
 
     def may_be_int(self, node, ctx):
         if isinstance(node, A.Num):
-            return False          
+            return False
         if isinstance(node, A.Call):
-            return False         
+            return False
         if isinstance(node, A.Paren):
             return self.may_be_int(node.expr, ctx)
         if isinstance(node, A.Unary):
             return self.may_be_int(node.operand, ctx)
         if isinstance(node, A.BinOp):
-            return False          
+            return False
         if isinstance(node, A.Name):
             if "." in node.name:
-                return True       
+                return True
             if self.cython and node.name in self.info.typed_num:
-                return False     
+                return False
             return True
         return True
 
@@ -368,7 +663,7 @@ class Emitter:
             elif isinstance(part, A.Index):
                 out.append(f"str({self.gen_expr(part, ctx)})")
             else:
-                raise CodegenError("字符串拼接里出现了不支持的子表达式")
+                raise CodegenError(err("E159"))
         return "(" + " + ".join(out) + ")"
 
     def gen_name(self, name, ctx):
@@ -379,8 +674,6 @@ class Emitter:
             return f"_rt.get_dotted({name!r}, globals())"
         if name in ctx["params"]:
             return "_p_" + name
-        if name in self.info.globals:
-            return "v_" + name
         if name in PY_LITERALS:
             return PY_LITERALS[name]
         return f"_rt.getvar({name!r}, globals())"
@@ -396,33 +689,11 @@ class Emitter:
 
     def gen_call(self, node, ctx, statement=False):
         name = node.name
-        args = node.args
-        if name.endswith(".init"):
-            cls = name[:-5]
-            if args:
-                inner = ", ".join(self.gen_arg(a, ctx) for a in args)
-                call = f"_rt.instantiate({cls!r}, [{inner}])"
-            else:
-                call = f"_rt.instance_of({cls!r})"
-            if self.info.needs_tracking:
-                call = f"_rt.res({name!r}, {call})"
-            return call
-        fn = self.info.functions.get(name)
-        if fn is not None:
-            if not args and len(fn.params) == 1:
-                args_src = [f"_rt.lr_get({name!r}, {fn.decorator!r})"]
-            else:
-                args_src = [self.gen_arg(a, ctx) for a in args]
-            call = f"{fn.python_name}({', '.join(args_src)})"
-            if self.info.needs_tracking:
-                call = f"_rt.res({name!r}, {call}, {fn.decorator!r})"
-            return call
-        args_src = [self.gen_arg(a, ctx) for a in args]
-        if "." in name:
-            return f"_rt.call_dynamic({name!r}, [{', '.join(args_src)}], globals())"
-        if name in BUILTINS:
-            return f"{name}({', '.join(args_src)})"
-        return f"_rt.call_dynamic({name!r}, [{', '.join(args_src)}], globals())"
+        args_src = [self.gen_arg(a, ctx) for a in node.args]
+        args_src_text = ", ".join(args_src)
+        if name in BUILTINS and name not in self.info.functions:
+            return f"{name}({args_src_text})"
+        return f"_rt.call_dynamic({name!r}, [{args_src_text}], globals())"
 
 
 # ---------------- 工具 ----------------
@@ -458,7 +729,7 @@ def bound_names(stmts):
             elif isinstance(s, A.While):
                 walk(s.body)
             elif isinstance(s, A.Def):
-                funcs.add(s.name)
+                pass
 
     walk(stmts)
     return vars_, funcs

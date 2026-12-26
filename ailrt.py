@@ -1,10 +1,7 @@
-"""AIL 编译产物运行时（ailrt）。
+"""AIL 新语法编译产物的运行时（独立于解释器）。
 
-语义严格对齐现有解释器（advanced_syntax / tools / py_import / nn）：
-- 所有数值运算结果最终是 float；
-- 变量名会被编译器 mangle 成 v_xxx / 参数 _p_xxx，所以这里按 AIL 原名查表；
-- 实例是 dict：{member: {"type": ..., "value": ...}}，与解释器完全相同，
-  因此 print(实例) 的输出也能一致。
+编译后的模块定义函数并调用这里的注册/查找入口；集合/类/实例/bool/signal
+等共享状态放在 ail_core 中，与解释器保持一致。
 """
 import builtins
 import importlib
@@ -14,31 +11,36 @@ import numbers
 import os
 import sys
 
-# ---------------- 全局状态（对应解释器的各个 dictionary） ----------------
-LAYERS = {}            # layer_auto 定义：name -> [(in, out), ...]
-TRAIN_CLASS = {}       # CLASS: train 成员
-CLASSES = {}           # 类表：name -> {member: {"type","value"}}
-FUNCS = {}             # 动态调用注册表：name -> {"fn","nparams","decorator","kind"}
-IMPORTED_VARS = {}     # import ... with attribute 带进来的变量（原名或 ns.name）
+import ail_core as core
+from ail_errors import err
 
+AI_API = {}
+FUNCS = {}
+LAYERS = {}
+TRAIN_CLASS = {}
 last_value = None
 last_return = {}
-pending_main = False
-pending_finish = False
-
-BUILTIN_FUNCTIONS = {}
-for _name in ("abs", "bool", "chr", "dict", "float", "hash", "hex",
-              "int", "len", "list", "max", "min", "oct", "ord", "print",
-              "repr", "round", "set", "sorted", "str", "sum", "tuple", "type"):
-    BUILTIN_FUNCTIONS[_name] = getattr(builtins, _name)
+IMPORTED_VARS = {}
 
 
-# ---------------- 打印 / 数值 ----------------
+class _Missing:
+    pass
+
+
+MISSING = _Missing()
+_FRAMES = []          # 当前函数/实例参数帧
+_TRY_BUSY = [False]
+_CALLBACK_RESULT = [None]
+
+
+# ---------------- 基础工具 ----------------
 def show(value):
     if isinstance(value, (list, tuple)):
         return "[" + ", ".join(show(x) for x in value) + "]"
     if isinstance(value, dict):
         return str(value)
+    if isinstance(value, (core.AilInstance, core.AilClass)):
+        return repr(value)
     if hasattr(value, "__dict__") and not isinstance(value, type):
         return "<" + type(value).__name__ + ">"
     return str(value)
@@ -53,42 +55,21 @@ def numify(value):
 
 
 def value(result):
-    """复刻解释器 eval_expr 对“函数调用结果”的再解释：
-
-    - 纯数字列表会被拆成 token 后整体当数值 → 变成第一个元素的 float；
-    - 空列表 / 含字符串的列表 → 解释器会报错；
-    - 其它对象（层列表、dict 等）原样返回。
-    """
     if isinstance(result, list):
         if not result:
-            raise SyntaxError("无法求值: []")
+            raise SyntaxError(err("E030", tokens="[]"))
         if all(isinstance(x, (int, float)) and not isinstance(x, bool)
                for x in result):
             return float(result[0])
         if all(isinstance(x, (int, float, str)) and not isinstance(x, bool)
                for x in result):
-            raise SyntaxError("无法求值: 含字符串的列表")
+            raise SyntaxError(err("E030", tokens="含字符串的列表"))
         return result
     return numify(result)
 
 
-def invalid_input():
-    # 解释器 input() 无参分支找 BUILTIN_FUNCTIONS["input"]，那里没有 input
-    raise KeyError("input")
-
-
-def invalid_list_literal():
-    raise SyntaxError("列表字面量只能出现在声明/赋值右侧")
-
-
-def invalid_unary_minus():
-    raise SyntaxError("一元负号只支持整个表达式为 -数字")
-
-
-def add(a, b):
-    if isinstance(a, str) or isinstance(b, str):
-        return _cat(a) + _cat(b)
-    return a + b
+def truth(v):
+    return bool(v)
 
 
 def _cat(v):
@@ -97,105 +78,1046 @@ def _cat(v):
     return show(v)
 
 
-# ---------------- 变量 / 成员 ----------------
-def getvar(name, g):
+def add(a, b):
+    if isinstance(a, str) or isinstance(b, str):
+        return _cat(a) + _cat(b)
+    return a + b
+
+
+def div(a, b):
+    try:
+        return a / b
+    except ZeroDivisionError:
+        raise ZeroDivisionError(err("E020"))
+
+
+def compare(op, a, b):
+    if op in (">", "<", ">=", "<="):
+        if isinstance(a, str) or isinstance(b, str):
+            if not (isinstance(a, str) and isinstance(b, str)):
+                raise SyntaxError(err("E032", tokens=[op]))
+        else:
+            a, b = float(a), float(b)
+    if op == "==":
+        if isinstance(a, str) or isinstance(b, str):
+            return a == b
+        try:
+            return float(a) == float(b)
+        except (TypeError, ValueError):
+            return a == b
+    if op == "!=":
+        if isinstance(a, str) or isinstance(b, str):
+            return a != b
+        try:
+            return float(a) != float(b)
+        except (TypeError, ValueError):
+            return a != b
+    return {">": lambda: a > b, "<": lambda: a < b,
+            ">=": lambda: a >= b, "<=": lambda: a <= b}[op]()
+
+
+def shorthand(left, options):
+    for opt in options:
+        if isinstance(left, str) or isinstance(opt, str):
+            if left == opt:
+                return True
+        else:
+            try:
+                if float(left) == float(opt):
+                    return True
+            except (TypeError, ValueError):
+                if left == opt:
+                    return True
+    return False
+
+
+# ---------------- 变量/成员 ----------------
+def loc(line=0, col=0):
+    return None
+
+
+def invalid_list_literal():
+    raise SyntaxError(err("E060"))
+
+
+def invalid_unary_minus():
+    raise SyntaxError(err("E061"))
+
+
+def assign_global(name, value, g):
+    if name in core.BOOLS:
+        core.set_bool(name, value)
+    else:
+        g["v_" + name] = value
+
+
+def add_collection_member(coll, member, kind, value):
+    core.add_collection_member(coll, member, kind, value)
+
+
+def collection_ref(name, g):
+    try:
+        return getvar(name, g)
+    except (NameError, KeyError):
+        return 0
+
+
+def eval_safe(fn, default=0):
+    try:
+        return fn()
+    except (NameError, KeyError, IndexError):
+        return default
+
+
+def import_ail_missing(rel, namespace=None, attribute=None):
+    raise FileNotFoundError(err("E004", path=rel))
+
+
+def _frame_get(name):
+    for local in reversed(_FRAMES):
+        if name in local:
+            return True, local[name]
+    return False, None
+
+
+def _frame_set(name, value):
+    for local in reversed(_FRAMES):
+        if name in local:
+            local[name] = value
+            return True
+    return False
+
+
+def getname(name, g):
+    found, v = _frame_get(name)
+    if found:
+        return v
+    inst = core.current_instance()
+    if inst is not None:
+        e = core.find_member(inst, name)
+        if e is not None:
+            return e.get("value")
+    coll = core.current_collection()
+    if coll:
+        e = core.collection_member(coll, name)
+        if e is not None:
+            return e.get("value")
     key = "v_" + name
     if key in g:
         return g[key]
+    if name in g:
+        return g[name]
     if name in IMPORTED_VARS:
         return IMPORTED_VARS[name]
-    raise NameError(f"未定义变量: {name}")
+    if name in core.BOOLS:
+        return core.get_bool(name)
+    if name in core.CLASSES:
+        cls = core.CLASSES[name]
+        if cls.latest_id is not None and cls.latest_id in cls.instances:
+            return cls.instances[cls.latest_id]
+        return cls
+    if name in core.COLLECTIONS:
+        return core.COLLECTIONS[name]
+    raise NameError(err("E023", name=name))
+
+
+def setname(name, value, g):
+    if _frame_set(name, value):
+        return
+    key = "v_" + name
+    if name in core.BOOLS:
+        core.BOOLS[name]["value"] = bool(value)
+        return
+    g[key] = value
+
+
+def arg_name(name, g):
+    try:
+        return getname(name, g)
+    except (NameError, KeyError):
+        return name
+
+
+def _split_member(path):
+    if "." not in path:
+        return path, []
+    parts = path.split(".")
+    return parts[0], parts[1:]
 
 
 def get_member(obj, member):
-    """类实例作为函数参数时的成员读取（解释器走 CALL_STACK + dict）。"""
-    if isinstance(obj, dict) and member in obj:
-        entry = obj[member]
-        if isinstance(entry, dict) and "value" in entry:
-            return entry["value"]
-    raise NameError(f"无法读取成员: {member}")
+    e = core.find_member(obj, member)
+    if e is not None:
+        return e.get("value")
+    if isinstance(obj, dict):
+        if member in obj:
+            return obj[member]
+        if "members" in obj and member in obj["members"]:
+            return obj["members"][member].get("value")
+        if "funcs" in obj and member in obj["funcs"]:
+            return obj["funcs"][member]
+    if isinstance(obj, core.AilInstance):
+        pass
+    raise NameError(err("E023", name=member))
 
 
 def set_member(obj, member, value):
-    if isinstance(obj, dict):
-        if member in obj and isinstance(obj[member], dict) \
-                and "value" in obj[member]:
-            obj[member]["value"] = value
-            return
-        obj[member] = {"type": "any", "value": value}
+    if isinstance(obj, (core.AilInstance, core.AilClass)):
+        core.set_attr(obj, member, value)
         return
-    raise NameError(f"无法赋值成员: {member}")
+    if isinstance(obj, str) and obj in core.COLLECTIONS:
+        core.set_attr(obj, member, value)
+        return
+    if isinstance(obj, dict):
+        if ("members" in obj and isinstance(obj["members"], dict)
+                and member in obj["members"]):
+            obj["members"][member]["value"] = value
+        elif member in obj and isinstance(obj[member], dict) and "value" in obj[member]:
+            obj[member]["value"] = value
+        else:
+            obj[member] = value
+        return
+    raise NameError(err("E045", value=f"{obj}.{member}"))
 
 
 def get_dotted(path, g):
-    if "." not in path:
-        return getvar(path, g)
-    base, member = path.split(".", 1)
-    v = g.get("v_" + base)
-    if isinstance(v, dict) and member in v:
-        entry = v[member]
-        if isinstance(entry, dict) and "value" in entry:
-            return entry["value"]
     if path in IMPORTED_VARS:
         return IMPORTED_VARS[path]
-    cls = CLASSES.get(base)
-    if cls and member in cls:
-        entry = cls[member]
-        if isinstance(entry, dict) and "value" in entry:
-            return entry["value"]
-    raise NameError(f"无法读取: {path}")
+    head, rest = _split_member(path)
+    obj = None
+    try:
+        obj = getname(head, g)
+    except (NameError, KeyError):
+        if head in core.COLLECTIONS:
+            obj = core.COLLECTIONS[head]
+        elif head in core.CLASSES:
+            cls = core.CLASSES[head]
+            obj = cls.instances.get(cls.latest_id) if cls.latest_id is not None else cls
+    if obj is None:
+        raise NameError(err("E023", name=path))
+    cur = obj
+    for m in rest:
+        if cur is core.COLLECTIONS.get(head) if isinstance(head, str) else False:
+            e = core.collection_member(head, m)
+            cur = e.get("value") if e else None
+        elif isinstance(cur, core.AilInstance):
+            e = core.find_member(cur, m)
+            if e is None:
+                e = core.find_member(cur.cls, m) if cur.cls else None
+            cur = e.get("value") if e else None
+        elif isinstance(cur, core.AilClass):
+            e = core.find_member(cur, m)
+            cur = e.get("value") if e else None
+        elif isinstance(cur, dict):
+            if "members" in cur and m in cur["members"]:
+                cur = cur["members"][m].get("value")
+            elif m in cur:
+                cur = cur[m]
+            else:
+                e = core.collection_member(head, m) if head in core.COLLECTIONS else None
+                cur = e.get("value") if e else None
+        else:
+            cur = None
+        if cur is None:
+            raise NameError(err("E023", name=path))
+    if cur is None:
+        raise NameError(err("E023", name=path))
+    return cur
 
 
 def set_dotted(path, value, g):
-    if "." not in path:
-        raise NameError(f"无法赋值: {path}")
-    base, member = path.split(".", 1)
-    inst = g.get("v_" + base)
-    if isinstance(inst, dict) and member in inst:
-        if isinstance(inst[member], dict) and "value" in inst[member]:
-            inst[member]["value"] = value
-            return
-    if isinstance(inst, dict):
-        inst[member] = {"type": "any", "value": value}
+    head, rest = _split_member(path)
+    if not rest:
+        setname(path, value, g)
         return
-    cls = CLASSES.get(base)
-    if cls and member in cls:
-        cls[member]["value"] = value
-        return
-    raise NameError(f"无法赋值: {path}")
+    obj = None
+    try:
+        obj = getname(head, g)
+    except (NameError, KeyError):
+        if head in core.COLLECTIONS:
+            obj = head
+        elif head in core.CLASSES:
+            obj = core.CLASSES[head]
+    if obj is None:
+        if head in core.COLLECTIONS:
+            obj = head
+        else:
+            raise NameError(err("E045", value=path))
+    if len(rest) > 1:
+        obj = get_member(obj, rest[0])
+        rest = rest[1:]
+    set_member(obj, rest[0], value)
 
 
-# ---------------- 数组下标 ----------------
+def getvar(name, g):
+    return getname(name, g)
+
+
 def index(value, i):
     if isinstance(value, (list, str)):
         try:
             return value[int(i)]
-        except IndexError:
-            raise IndexError(f"下标越界: [{i}]")
-    raise TypeError(f"不能下标访问: {type(value).__name__}")
-
-
-def index_set(path, i, value, g):
-    target = getvar(path, g) if "." not in path else get_dotted(path, g)
-    index_set_value(target, i, value)
+        except (IndexError, ValueError):
+            raise IndexError(err("E065", i=i))
+    raise TypeError(err("E066", type=type(value).__name__))
 
 
 def index_set_value(target, i, value):
     if not isinstance(target, list):
-        raise TypeError(f"不是数组，不能下标赋值")
+        raise TypeError(err("E067"))
     try:
         target[int(i)] = value
-    except IndexError:
-        raise IndexError(f"下标越界: [{i}]")
+    except (IndexError, ValueError):
+        raise IndexError(err("E065", i=i))
 
 
-# ---------------- 类 / 实例 ----------------
-def class_set(cls, member, kind, value):
-    CLASSES.setdefault(cls, {})[member] = {"type": kind, "value": value}
+def index_set(path, i, value, g):
+    target = getname(path, g) if "." not in path else get_dotted(path, g)
+    index_set_value(target, i, value)
 
 
+# ---------------- 函数条目 ----------------
+def make_entry(name, pyfn, params, decorator=None, owner=None,
+               collection=None, instance=None, kind="ail"):
+    return {
+        "key": name, "kind": kind, "python": pyfn,
+        "params": list(params or []), "decorator": decorator,
+        "owner": owner, "collection": collection, "instance": instance,
+        "globals": getattr(pyfn, "__globals__", None),
+    }
+
+
+def register_func(name, pyfn, params, decorator=None):
+    entry = make_entry(name, pyfn, params, decorator)
+    FUNCS[name] = entry
+    return entry
+
+
+def register_collection_func(coll, name, pyfn, params, decorator=None):
+    entry = make_entry(f"{coll}.{name}", pyfn, params, decorator,
+                       owner=coll, collection=coll)
+    FUNCS[f"{coll}.{name}"] = entry
+    core.add_collection_func(coll, name, entry)
+    return entry
+
+
+def register_instance_func(target, name, pyfn, params, decorator=None,
+                           collection=None):
+    entry = make_entry(getattr(target, "name", None) + "." + name if getattr(target, "name", None) else name,
+                       pyfn, params, decorator,
+                       owner=getattr(target, "name", None),
+                       collection=collection or getattr(target, "collection", None),
+                       instance=target if isinstance(target, core.AilInstance) else None)
+    core.set_func(target, name, entry)
+    return entry
+
+
+def register_class_func(target, name, pyfn, params, decorator=None,
+                        collection=None):
+    entry = make_entry(getattr(target, "name", None) + "." + name if getattr(target, "name", None) else name,
+                       pyfn, params, decorator,
+                       owner=target.name, collection=collection or getattr(target, "collection", None))
+    core.set_func(target, name, entry)
+    return entry
+
+
+def _nearest_return(name):
+    if name in FUNCS:
+        v = last_return.get(name)
+        if v is not None:
+            return v
+        return last_value
+    return None
+
+
+def call_python(fn, args):
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return fn(*args)
+    required = [n for n, p in params.items()
+                if p.default is p.empty
+                and p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)]
+    if len(required) == len(params) and len(required) - 1 == len(args):
+        return fn(fn, *args)
+    return fn(*args)
+
+
+def call_entry(entry, args, name=None, instance=None):
+    global last_value
+    if entry.get("kind") == "py":
+        result = call_python(entry["python"], args)
+        last_value = result
+        last_return[name] = result
+        return result
+    if entry.get("kind") == "py_class":
+        return entry["python"](*args)
+    name = name or entry.get("key")
+    decorator = entry.get("decorator")
+    dec_target = None
+    if isinstance(decorator, (tuple, list)) and len(decorator) >= 2:
+        dec_target = decorator[1]
+    params = entry.get("params") or []
+    args = list(args or [])
+    if not args and len(params) == 1:
+        v = last_return.get(dec_target) if dec_target else None
+        if v is None:
+            v = _nearest_return(name)
+        if v is None:
+            raise TypeError(err("E049", name=name))
+        args = [v]
+    if len(params) != len(args):
+        raise TypeError(err("E050", name=name, count=len(params), given=len(args)))
+    pyfn = entry.get("python")
+    local = dict(zip(params, args))
+    _FRAMES.append(local)
+    ctx = instance or entry.get("instance")
+    if ctx is None and entry.get("owner"):
+        owner = entry["owner"]
+        if owner in core.CLASSES:
+            ctx = core.CLASSES[owner]
+    collection = entry.get("collection") or getattr(ctx, "collection", None) or entry.get("owner")
+    pushed = False
+    if ctx is not None or collection:
+        core.push_context(ctx, collection)
+        pushed = True
+    try:
+        result = pyfn(*args)
+    finally:
+        if pushed:
+            core.pop_context()
+        _FRAMES.pop()
+    last_value = result
+    if isinstance(decorator, (tuple, list)) and decorator and decorator[0] == "@@":
+        last_return[dec_target] = result
+    last_return[name] = result
+    return result
+
+
+def _entry_globals(entry):
+    g = entry.get("globals")
+    if g:
+        return g
+    fn = entry.get("python")
+    if callable(fn):
+        return getattr(fn, "__globals__", {})
+    return {}
+
+
+def _builtin(name, args):
+    if name == "len":
+        return float(len(args[0])) if args else 0.0
+    if name == "int":
+        return int(args[0]) if args else 0
+    if name == "float":
+        return float(args[0]) if args else 0.0
+    if name == "str":
+        return show(args[0]) if args else ""
+    if name == "bool":
+        return bool(args[0]) if args else False
+    if name == "abs":
+        return abs(args[0])
+    if name == "round":
+        return round(*args)
+    if name == "sum":
+        return sum(args[0])
+    if name == "min":
+        return min(args[0]) if len(args) == 1 else min(args)
+    if name == "max":
+        return max(args[0]) if len(args) == 1 else max(args)
+    if name == "sorted":
+        return sorted(args[0])
+    if name == "list":
+        return list(args[0]) if args else []
+    if name == "tuple":
+        return tuple(args[0]) if args else ()
+    if name == "dict":
+        return dict(args[0]) if args else {}
+    if name == "set":
+        return set(args[0]) if args else set()
+    if name == "type":
+        return type(args[0]).__name__ if args else ""
+    if name == "ord":
+        return ord(args[0])
+    if name == "chr":
+        return chr(int(args[0]))
+    if name == "repr":
+        return repr(args[0])
+    if name == "hash":
+        return hash(args[0])
+    if name == "hex":
+        return hex(int(args[0]))
+    if name == "oct":
+        return oct(int(args[0]))
+    if name == "input":
+        raise KeyError(err("E003"))
+    raise NameError(err("E048", name=name))
+
+
+def call_dynamic(name, args, g):
+    global last_value
+    if name == "callback":
+        return run_callback()
+    if name.endswith(".init"):
+        base = name[:-5]
+        if base in core.COLLECTIONS:
+            import copy as _copy
+            col = core.COLLECTIONS[base]
+            snap = {
+                "members": {
+                    k: {"type": e.get("type"),
+                        "value": _copy.deepcopy(e.get("value"))}
+                    for k, e in (col.get("members") or {}).items()
+                },
+                "funcs": dict(col.get("funcs") or {}),
+            }
+            return res(name, snap)
+        result = instantiate(base, args or [])
+        return res(name, result)
+    found, v = _frame_get(name)
+    if found and isinstance(v, dict) and ("python" in v or "params" in v):
+        return call_entry(v, args, name)
+    if "." in name:
+        head, method = name.rsplit(".", 1)
+        target = None
+        try:
+            target = getname(head, g)
+        except (NameError, KeyError):
+            target = None
+        if target is None and head in core.CLASSES:
+            cls = core.CLASSES[head]
+            target = cls.instances.get(cls.latest_id) if cls.latest_id is not None else cls
+        if target is None and head in core.COLLECTIONS:
+            target = core.COLLECTIONS[head]
+        if isinstance(target, list) and method == "forward":
+            result = forward_network(target, args[0] if args else None)
+            return res(name, result)
+        if method == "get":
+            val = args[0] if args else target
+            setname(head, val, g)
+            return res(name, val)
+        if isinstance(target, (core.AilInstance, core.AilClass)):
+            if method == "run":
+                inst = target
+                if isinstance(inst, core.AilClass):
+                    inst = inst.instances.get(inst.latest_id)
+                result = run_instance(inst, None)
+                last_return[name] = result
+                return result
+            if method == "get":
+                val = args[0] if args else target
+                setname(head, val, g)
+                return res(name, val)
+            if method == "id":
+                result = target.id if isinstance(target, core.AilInstance) else target
+                return res(name, result)
+            if method == "with":
+                if args:
+                    target.parent = args[0]
+                return target
+            if method == "new":
+                if isinstance(target, core.AilClass):
+                    inst_id = args[0] if args and isinstance(args[0], (int, float)) else 0
+                    inst = core.ensure_instance(target, int(inst_id))
+                    return res(name, inst)
+            f = core.find_func(target, method)
+            if f is not None:
+                return call_entry(f, args, name, target)
+        if isinstance(target, dict) and "funcs" in target:
+            f = target["funcs"].get(method)
+            if f is not None:
+                return call_entry(f, args, name)
+        if head in core.CLASSES:
+            f = core.find_func(core.CLASSES[head], method)
+            if f is not None:
+                return call_entry(f, args, name, core.CLASSES[head])
+        if head in core.COLLECTIONS:
+            f = core.collection_func(head, method)
+            if f is not None:
+                return call_entry(f, args, name)
+        # 命名空间导入的函数（train_mai.main / np.sum）
+        entry = FUNCS.get(name)
+        if entry is not None:
+            return call_entry(entry, args, name)
+        raise NameError(err("E048", name=name))
+
+    entry = FUNCS.get(name)
+    instance_ctx = None
+    if entry is None:
+        cur = core.current_instance()
+        if cur is not None:
+            entry = core.find_func(cur, name)
+            instance_ctx = cur
+        if entry is None:
+            coll = core.current_collection()
+            if coll:
+                entry = core.collection_func(coll, name)
+        if entry is None and name in core.CLASSES:
+            cls = core.CLASSES[name]
+            if args:
+                inst_id = int(args[0]) if isinstance(args[0], (int, float)) else 0
+            else:
+                inst_id = cls.latest_id if cls.latest_id is not None else 0
+            inst = core.ensure_instance(cls, inst_id)
+            return res(name, inst)
+    if entry is None:
+        try:
+            return _builtin(name, args or [])
+        except NameError:
+            raise NameError(err("E048", name=name))
+    return call_entry(entry, args, name, instance_ctx)
+
+
+def res(name, value):
+    global last_value
+    last_value = value
+    last_return[name] = value
+    return value
+
+
+# ---------------- 类/实例/块 ----------------
+def _num(v):
+    if isinstance(v, (int, float)) and not isinstance(v, bool):
+        return int(v)
+    return None
+
+
+def spec_default(spec, g=None):
+    g = g or {}
+    if spec is None:
+        return MISSING
+    if not isinstance(spec, (tuple, list)):
+        return spec
+    kind = spec[0]
+    if kind == "member":
+        _, owner, member = spec
+        if owner in core.COLLECTIONS:
+            e = core.collection_member(owner, member)
+            if e is not None:
+                return e.get("value")
+        try:
+            obj = getname(owner, g)
+        except Exception:
+            obj = core.CLASSES.get(owner)
+        if obj is not None:
+            e = core.find_member(obj, member) if isinstance(obj, (core.AilInstance, core.AilClass)) else None
+            if e is not None:
+                return e.get("value")
+        return MISSING
+    if kind == "call":
+        _, owner, member = spec
+        e = core.collection_func(owner, member)
+        if e is not None:
+            return e
+        try:
+            obj = getname(owner, g)
+        except Exception:
+            obj = core.CLASSES.get(owner)
+        if obj is not None:
+            f = core.find_func(obj, member) if isinstance(obj, (core.AilInstance, core.AilClass)) else None
+            if f is not None:
+                return f
+        return MISSING
+    if kind == "expr":
+        fn = spec[1]
+        try:
+            return fn()
+        except Exception:
+            return MISSING
+    if kind == "value":
+        return spec[1]
+    return MISSING
+
+
+def _normalize_specs(specs):
+    out = []
+    for s in specs or []:
+        if isinstance(s, dict):
+            out.append(s)
+    return out
+
+
+def expand_specs(specs):
+    out = []
+    for s in specs or []:
+        if isinstance(s, dict) and s.get("all"):
+            coll = s["all"]
+            c = core.COLLECTIONS.get(coll) or {}
+            for name in c.get("members", {}):
+                out.append({"name": name, "default": ("member", coll, name)})
+        elif isinstance(s, dict):
+            out.append(s)
+    return out
+
+
+def bind_specs(specs, args, g, inst=None):
+    values = {}
+    for i, p in enumerate(specs or []):
+        name = p.get("name")
+        if args is not None and i < len(args) and args[i] is not None:
+            values[name] = args[i]
+            continue
+        if inst is not None:
+            e = core.find_member(inst, name)
+            if e is not None:
+                values[name] = e.get("value")
+                continue
+        v = spec_default(p.get("default"), g)
+        values[name] = v if v is not MISSING else 0
+    return values
+
+
+def _apply_desc_members_funcs(target, collection, desc, inst=None):
+    if not desc:
+        return None
+    for kind, name, val in desc.get("members") or []:
+        if isinstance(target, (core.AilInstance, core.AilClass)):
+            core.set_member(target, name, kind, val)
+        elif collection:
+            core.add_collection_member(collection, name, kind, val)
+    for name, pyfn, params, deco in desc.get("funcs") or []:
+        if isinstance(target, core.AilInstance):
+            entry = register_instance_func(target, name, pyfn, params, deco, collection)
+        elif isinstance(target, core.AilClass):
+            entry = register_class_func(target, name, pyfn, params, deco, collection)
+        elif collection:
+            entry = register_collection_func(collection, name, pyfn, params, deco)
+        else:
+            continue
+        if isinstance(target, (core.AilInstance, core.AilClass)):
+            pass
+        _ = entry
+    return desc.get("body")
+
+
+def define_class_chain(base, collection, specs, parent, desc, g):
+    specs = expand_specs(specs)
+    if isinstance(parent, str) and parent in core.CLASSES:
+        parent = core.CLASSES[parent]
+    cls = core.define_class(base, collection, specs, parent, replace=True)
+    if collection:
+        core.collection(collection).setdefault("classes", {})[base] = cls
+    if desc is not None:
+        body = _apply_desc_members_funcs(cls, collection, desc, inst=None)
+        cls.body = body
+        if body is not None:
+            frame = bind_specs(cls.params, None, g, inst=None)
+            if frame:
+                _FRAMES.append(frame)
+            core.push_context(cls, collection)
+            try:
+                body()
+            finally:
+                core.pop_context()
+                if frame:
+                    _FRAMES.pop()
+    return cls
+
+
+def run_instance(inst, param_args=None):
+    if inst is None:
+        return None
+    cls = inst.cls
+    frame = None
+    if cls and cls.params:
+        frame = {}
+        for i, p in enumerate(cls.params):
+            name = p.get("name")
+            if param_args is not None and i < len(param_args):
+                frame[name] = param_args[i]
+                continue
+            e = core.find_member(inst, name)
+            if e is not None:
+                frame[name] = e.get("value")
+                continue
+            v = spec_default(p.get("default"))
+            frame[name] = v if v is not MISSING else 0
+    if frame:
+        _FRAMES.append(frame)
+    core.push_context(inst, inst.collection)
+    try:
+        if inst.body is not None:
+            return inst.body()
+        return None
+    finally:
+        core.pop_context()
+        if frame:
+            _FRAMES.pop()
+
+
+def amp_instance(base, collection, call_args, methods, desc, g):
+    methods = methods or []
+    def method_args(name):
+        for m, a in methods:
+            if m == name:
+                return a
+        return None
+    def has_method(name):
+        return any(m == name for m, _ in methods)
+    cls = core.get_class(base)
+    if cls is None:
+        if collection:
+            # 变体：X.&xx.with(y).id(1) —— 未声明过的类在集合里就地定义
+            cls = core.define_class(base, collection)
+            core.collection(collection).setdefault("classes", {})[base] = cls
+        else:
+            raise NameError(err("E006", name=base))
+    with_args = method_args("with")
+    if with_args:
+        cls.parent = with_args[0]
+    id_args = method_args("id")
+    run_args = method_args("run")
+    inst_id = None
+    if id_args:
+        inst_id = _num(id_args[0])
+        if inst_id is None and len(id_args) >= 2:
+            inst_id = _num(id_args[1])
+    elif run_args:
+        if len(run_args) >= 1:
+            inst_id = _num(run_args[0])
+        if inst_id is None and len(run_args) >= 2:
+            inst_id = _num(run_args[-1])
+    elif call_args is not None and not cls.params and len(call_args) == 1:
+        inst_id = _num(call_args[0])
+    if inst_id is None:
+        if has_method("run") and cls.latest_id is not None:
+            inst_id = cls.latest_id
+        else:
+            inst_id = 0
+    run_mode = has_method("run")
+    param_values = call_args if (run_mode and cls.params) else None
+    inst = core.ensure_instance(cls, inst_id)
+    if desc is not None:
+        body = _apply_desc_members_funcs(inst, collection or cls.collection, desc, inst=inst)
+        inst.body = body
+        return inst
+    if run_mode:
+        if cls.params and run_args:
+            inst_id2 = _num(run_args[0])
+            if inst_id2 is not None and inst_id2 != inst_id:
+                inst = core.ensure_instance(cls, inst_id2)
+        return run_instance(inst, param_values)
+    return inst
+
+
+def amp_expr(base, call_args, methods, g):
+    methods = methods or []
+    obj = None
+    if base in core.CLASSES:
+        cls = core.CLASSES[base]
+        obj = cls.instances.get(cls.latest_id) if cls.latest_id is not None else cls
+    if obj is None:
+        try:
+            obj = getname(base, g)
+        except (NameError, KeyError):
+            obj = None
+    if obj is None:
+        if base == "exit":
+            return run_exit_statement(call_args or [], terminate=False)
+        raise NameError(err("E006", name=base))
+    # 开头的括号调用（&xx(1)）：methods 里用 ("__call__", args) 表示
+    if call_args is not None:
+        methods = [("__call__", call_args)] + list(methods)
+    for m, vals in methods:
+        if m is None:
+            continue
+        vals = vals or []
+        if m == "run":
+            inst = obj
+            if isinstance(inst, core.AilClass):
+                inst = inst.instances.get(inst.latest_id)
+            return run_instance(inst, None)
+        if m == "get":
+            return vals[0] if vals else obj
+        if m == "with":
+            if vals and isinstance(obj, (core.AilClass, core.AilInstance)):
+                obj.parent = vals[0]
+            continue
+        if m == "id":
+            continue
+        if m == "new":
+            if isinstance(obj, core.AilClass):
+                iv = vals[0] if vals and isinstance(vals[0], (int, float)) else 0
+                obj = core.ensure_instance(obj, int(iv))
+                continue
+        if m == "__call__":
+            if isinstance(obj, core.AilClass):
+                iv = int(vals[0]) if vals and isinstance(vals[0], (int, float)) else (obj.latest_id if obj.latest_id is not None else 0)
+                obj = core.ensure_instance(obj, iv)
+            elif isinstance(obj, core.AilInstance) and obj.body is not None:
+                obj = run_instance(obj, vals)
+            continue
+        if isinstance(obj, (core.AilInstance, core.AilClass)):
+            f = core.find_func(obj, m)
+            if f is not None:
+                obj = call_entry(f, vals, f"{base}.{m}", obj)
+                continue
+            e = core.find_member(obj, m)
+            if e is not None:
+                obj = e.get("value")
+                continue
+        if m in ("i", "add"):
+            obj = call_dynamic(f"{base}.{m}", vals, g)
+            continue
+    return obj
+
+
+def instantiate(name, args):
+    cls = core.CLASSES.get(name)
+    if cls is None:
+        raise NameError(err("E044", name=name))
+    if args and isinstance(args[0], (int, float)) and not isinstance(args[0], bool):
+        inst_id = int(args[0])
+    else:
+        inst_id = cls.latest_id if cls.latest_id is not None else 0
+    return core.ensure_instance(cls, inst_id)
+
+
+# ---------------- bool / signal ----------------
+def set_bool(name, value):
+    core.set_bool(name, bool(value))
+
+
+def toggle_bool(name):
+    if name not in core.BOOLS:
+        raise NameError(err("E009", name=name))
+    core.toggle_bool(name)
+
+
+def add_signal(name, target, arg_fns):
+    core.add_signal(name, target, arg_fns)
+    core.SIGNAL_INVOKER = _signal_invoker
+
+
+def _signal_invoker(target, arg_fns):
+    vals = []
+    for fn in (arg_fns or []):
+        try:
+            vals.append(fn())
+        except Exception:
+            pass
+    if target in core.CLASSES:
+        cls = core.CLASSES[target]
+        inst = cls.instances.get(cls.latest_id) if cls.latest_id is not None else None
+        if inst is not None:
+            return run_instance(inst, vals)
+        return None
+    entry = FUNCS.get(target)
+    g = _entry_globals(entry) if entry else {}
+    return call_dynamic(target, vals, g)
+
+
+core.SIGNAL_INVOKER = _signal_invoker
+
+
+# ---------------- &main / &exit / &try ----------------
+def register_main(body):
+    core.MAIN_DEF = {"body": body}
+
+
+def run_main():
+    if core.MAIN_DEF:
+        return core.MAIN_DEF["body"]()
+    return None
+
+
+def register_exit(params, body):
+    core.EXIT_DEF = {"params": list(params or []), "body": body}
+
+
+def run_exit(args, g=None, terminate=True):
+    values = list(args or [])
+    d = core.EXIT_DEF
+    if d:
+        params = d.get("params") or []
+        local = {}
+        for i, p in enumerate(params):
+            if i < len(values):
+                local[p] = values[i]
+        if local:
+            _FRAMES.append(local)
+        try:
+            d["body"]()
+        finally:
+            if local:
+                _FRAMES.pop()
+    if terminate:
+        raise SystemExit(0)
+    return None
+
+
+def run_exit_statement(args, terminate=True):
+    return run_exit(args, terminate=terminate)
+
+
+def register_try(param, cases):
+    """cases: [(codes, body_fn), ...]"""
+    core.TRY_DEF = {
+        "param": param or "e",
+        "cases": [{"codes": list(codes), "body": fn} for codes, fn in cases],
+    }
+    core.CALLBACK = None
+
+
+def run_callback():
+    cb = core.CALLBACK
+    if cb is None:
+        raise RuntimeError(err("E008", stmt="callback()"))
+    _TRY_BUSY[0] = True
+    try:
+        return cb()
+    finally:
+        _TRY_BUSY[0] = False
+
+
+def handle_try_exception(exc, rerun):
+    import re
+    d = core.TRY_DEF
+    if not d or _TRY_BUSY[0]:
+        return None
+    text = str(exc)
+    m = re.search(r"\[([A-Z]+\d+)\]", text)
+    code = m.group(1) if m else None
+    if code is None and isinstance(exc, KeyError) and exc.args:
+        m = re.search(r"\[([A-Z]+\d+)\]", str(exc.args[0]))
+        code = m.group(1) if m else None
+    if code is None:
+        return None
+    for c in d.get("cases") or []:
+        if code in c["codes"]:
+            _TRY_BUSY[0] = True
+            old_cb = core.CALLBACK
+            core.CALLBACK = rerun
+            _CALLBACK_RESULT[0] = None
+            param = d.get("param", "e")
+            _FRAMES.append({param: code})
+            core.push_context(None, None)
+            try:
+                c["body"]()
+            finally:
+                core.pop_context()
+                _FRAMES.pop()
+                core.CALLBACK = old_cb
+                _TRY_BUSY[0] = False
+            return True
+    return None
+
+
+def run_guarded(fn, g=None):
+    if core.TRY_DEF is None:
+        return fn()
+    try:
+        return fn()
+    except SystemExit:
+        raise
+    except BaseException as exc:
+        if handle_try_exception(exc, fn):
+            return _CALLBACK_RESULT[0]
+        raise
+
+
+# ---------------- 层/训练/IO ----------------
 def _nn_state():
-    """与项目里的 nn/nn_state.py 同步：main.ail 里的训练函数会直接读它。"""
     try:
         from nn import nn_state
         return nn_state
@@ -213,163 +1135,45 @@ def set_layer(name, rows):
             pass
 
 
-def train_set(cls, member, raw):
-    TRAIN_CLASS.setdefault(cls, {})[member] = {"value": raw}
+def train_set(cls, member, value):
+    TRAIN_CLASS.setdefault(cls, {})[member] = {"value": value}
     ns = _nn_state()
     if ns is not None:
         try:
-            ns.TRAIN_class.setdefault(cls, {})[member] = {"value": raw}
+            ns.TRAIN_class.setdefault(cls, {})[member] = {"value": value}
         except Exception:
             pass
 
 
-def class_set_func(cls, member, fn, nparams, decorator=None):
-    CLASSES.setdefault(cls, {})[member] = {"type": "def", "value": fn}
-    FUNCS[cls + "." + member] = {
-        "kind": "ail", "fn": fn, "nparams": nparams, "decorator": decorator,
-    }
+def read_input():
+    return builtins.input()
 
 
-def instance_of(cls):
-    if cls not in CLASSES:
-        raise NameError(f"未定义类: {cls}")
-    out = {}
-    for member, entry in CLASSES[cls].items():
-        if entry.get("type") == "def":
-            continue
-        out[member] = {"type": entry.get("type"), "value": entry.get("value")}
-    return out
+def invalid_input():
+    raise KeyError(err("E003"))
 
 
-def _shape_rows(name):
-    return LAYERS.get(name)
+def save(path):
+    print(f"[save] {path}")
 
 
-def instantiate(class_path, args):
-    parts = class_path.split(".")
-    if len(parts) == 2:
-        namespace, class_name = parts
-        entry = CLASSES.get(namespace, {}).get(class_name)
-        if isinstance(entry, dict) and entry.get("type") == "py_class":
-            cls = entry["value"]
-            if args and len(args) == 1 and isinstance(args[0], str):
-                shape = _shape_rows(args[0])
-                if shape is not None:
-                    return [cls(i, o) for i, o in shape]
-            try:
-                return cls(*args)
-            except TypeError:
-                return cls
-        if class_name in CLASSES and class_name != namespace:
-            return instance_of(class_name)
-    elif class_path in CLASSES:
-        return instance_of(class_path)
-    raise NameError(f"未定义类: {class_path}")
+def path_str(value):
+    return value if isinstance(value, str) else show(value)
 
 
-# ---------------- 调用追踪（对应 last_value / last_return） ----------------
-def res(name, value, decorator=None):
-    global last_value
-    last_value = value
-    last_return[name] = value
-    if decorator:
-        if isinstance(decorator, (tuple, list)):
-            # 只有 @@ 才把结果回写给被装饰目标（@名字 只负责取它的返回值）
-            if decorator[0] == "@@":
-                last_return[decorator[1]] = value
-        else:
-            last_return[decorator] = value
-    return value
-
-
-def lr_get(name, decorator=None):
-    if decorator:
-        target = decorator[1] if isinstance(decorator, (tuple, list)) else decorator
-        value = last_return.get(target)
-        if value is not None:
-            return value
-    value = last_return.get(name)
-    if value is None:
-        value = last_value
-    if value is None:
-        raise TypeError(f"{name} 需要 1 个参数，但没有可用的上一个函数返回值")
-    return value
-
-
-def call_python(fn, args):
-    try:
-        params = inspect.signature(fn).parameters
-    except (TypeError, ValueError):
-        return fn(*args)
-    required = [n for n, p in params.items()
-                if p.default is p.empty
-                and p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)]
-    if len(required) == len(params) and len(required) - 1 == len(args):
-        return fn(fn, *args)
-    return fn(*args)
-
-
-def forward(net, x=None):
-    if not net:
-        return None
-    if x is None or isinstance(x, str) or not isinstance(x, (list, int, float)):
-        try:
-            import numpy as _np
-            size = net[0].w.shape[0]
-            x = _np.random.randn(1, size)
-        except Exception:
-            return net
-    else:
-        import numpy as _np
-        if not isinstance(x, list):
-            x = [x]
-        if x and isinstance(x[0], (int, float)):
-            x = [x]
-        x = _np.array(x, dtype=float)
-    for i, layer in enumerate(net):
-        activate = i != len(net) - 1
-        x = layer.forward(x, activate)
-    return x.tolist()
-
-
-def call_dynamic(name, args, g):
-    if name.endswith(".init"):
-        return res(name, instantiate(name[:-5], args))
-    if "." in name:
-        base, method = name.rsplit(".", 1)
-        target = g.get("v_" + base)
-        if isinstance(target, list) and method == "forward":
-            return res(name, forward(target, args[0] if args else None))
-    entry = FUNCS.get(name)
-    if entry is None:
-        builtin_fn = BUILTIN_FUNCTIONS.get(name)
-        if builtin_fn is not None:
-            return builtin_fn(*args)
-        raise NameError(f"未定义函数: {name}")
-    if not args and entry["nparams"] == 1:
-        args = [lr_get(name, entry.get("decorator"))]
-    if entry["kind"] == "py":
-        return res(name, call_python(entry["fn"], args))
-    fn = entry["fn"]
-    result = fn(*args)
-    return res(name, result, entry.get("decorator"))
-
-
-# ---------------- 导入 ----------------
+# ---------------- 路径/导入 ----------------
 def _root_dirs():
     dirs = [os.getcwd()]
 
     def add(directory):
         if directory and directory not in dirs:
             dirs.append(directory)
-
     try:
         if getattr(sys, "frozen", False):
             add(os.path.dirname(os.path.abspath(sys.executable)))
     except Exception:
         pass
     try:
-        # PyInstaller 单文件 / onedir：打包数据解压在系统临时目录 sys._MEIPASS
         add(getattr(sys, "_MEIPASS", None))
     except Exception:
         pass
@@ -403,7 +1207,33 @@ def _load_py_module(path):
     return module
 
 
-def import_ail(module_name, namespace, attribute):
+def import_python(rel, namespace=None, attribute=None):
+    path = resolve_path(rel)
+    if path is None:
+        raise FileNotFoundError(err("E004", path=rel))
+    module = _load_py_module(path)
+    for name, obj in vars(module).items():
+        if name.startswith("_"):
+            continue
+        if inspect.isroutine(obj):
+            if name in FUNCS:
+                continue
+            FUNCS[name] = {"kind": "py", "python": obj, "params": [], "decorator": None}
+        elif isinstance(obj, type):
+            if name not in core.CLASSES:
+                core.CLASSES[name] = obj
+    if namespace:
+        for name, obj in vars(module).items():
+            if name.startswith("_"):
+                continue
+            if inspect.isroutine(obj):
+                FUNCS.setdefault(namespace + "." + name, FUNCS.get(name))
+            elif isinstance(obj, type):
+                core.CLASSES.setdefault(namespace, {})[name] = {
+                    "type": "py_class", "value": obj}
+
+
+def import_ail(module_name, namespace=None, attribute=None):
     module = importlib.import_module(module_name)
     api = getattr(module, "AI_API", None) or {}
     for name, meta in (api.get("functions") or {}).items():
@@ -412,67 +1242,36 @@ def import_ail(module_name, namespace, attribute):
         fn, nparams, decorator = meta
         if fn is None:
             continue
-        entry = {"kind": "ail", "fn": fn,
-                 "nparams": nparams, "decorator": decorator}
+        entry = make_entry(name, fn, [f"_a{i}" for i in range(nparams)],
+                           decorator, kind="ail")
         target = name if namespace is None else namespace + "." + name
         FUNCS[target] = entry
         if namespace is not None and attribute:
             FUNCS.setdefault(name, entry)
-    for cls, members in (api.get("classes") or {}).items():
-        CLASSES.setdefault(cls, {}).update(members)
     if attribute:
         for name, value in (api.get("vars") or {}).items():
             target = name if namespace is None else namespace + "." + name
             IMPORTED_VARS[target] = value
 
 
-def import_python(rel, namespace):
-    path = resolve_path(rel)
-    if path is None:
-        raise FileNotFoundError(f"找不到文件: {rel}")
-    module = _load_py_module(path)
-    for name, obj in vars(module).items():
-        if name.startswith("_"):
-            continue
-        if inspect.isroutine(obj):
-            if name in FUNCS:
-                continue
-            try:
-                nparams = len(inspect.signature(obj).parameters)
-            except (TypeError, ValueError):
-                nparams = 0
-            FUNCS[name] = {"kind": "py", "fn": obj,
-                           "nparams": nparams, "decorator": None}
-        elif isinstance(obj, type):
-            if name not in CLASSES:
-                CLASSES[name] = {"python": obj}
-    if namespace:
-        for name, obj in vars(module).items():
-            if name.startswith("_"):
-                continue
-            if inspect.isroutine(obj):
-                FUNCS.setdefault(namespace + "." + name, FUNCS.get(name))
-        for name, obj in vars(module).items():
-            if name.startswith("_") or not isinstance(obj, type):
-                continue
-            CLASSES.setdefault(namespace, {})[name] = {
-                "type": "py_class", "value": obj}
-
-
-# ---------------- 其余语句 ----------------
-def read_input():
-    return builtins.input()
-
-
-def save(path):
-    global pending_finish
-    if pending_finish:
-        pending_finish = False
-        return
-    print(f"[save] {path}")
-
-
-def path_str(value):
-    if isinstance(value, str):
-        return value
-    return show(value)
+def forward_network(net, x=None):
+    if not net:
+        return None
+    if x is None or isinstance(x, str) or not isinstance(x, (list, int, float)):
+        try:
+            import numpy as _np
+            size = net[0].w.shape[0]
+            x = _np.random.randn(1, size)
+        except Exception:
+            return net
+    else:
+        import numpy as _np
+        if not isinstance(x, list):
+            x = [x]
+        if x and isinstance(x[0], (int, float)):
+            x = [x]
+        x = _np.array(x, dtype=float)
+    for i, layer in enumerate(net):
+        activate = i != len(net) - 1
+        x = layer.forward(x, activate)
+    return x.tolist()

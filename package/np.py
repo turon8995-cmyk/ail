@@ -1,4 +1,5 @@
 import numpy as np
+from ail_errors import err
 @staticmethod
 def array(data, dtype=None):
     return np.array(data, dtype=dtype)
@@ -275,7 +276,7 @@ def pairwise_dist(X, metric="euclidean"):
     elif metric == "cosine":
         norm = X / (np.linalg.norm(X, axis=1, keepdims=True) + 1e-8)
         return 1 - norm @ norm.T
-    raise ValueError(f"Unknown metric: {metric}")
+    raise ValueError(err("E080", metric=metric))
 @staticmethod
 def info(a):
     a = np.asarray(a)
@@ -362,7 +363,7 @@ class NPUtils:
         elif metric == "cosine":
             norm = X / (np.linalg.norm(X, axis=1, keepdims=True) + 1e-8)
             return 1 - norm @ norm.T
-        raise ValueError(f"Unknown metric: {metric}")
+        raise ValueError(err("E080", metric=metric))
 
     @staticmethod
     def one_hot(labels, num_classes=None):

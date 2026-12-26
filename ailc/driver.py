@@ -1,13 +1,10 @@
 import hashlib
 import os
 
-from .frontend import compile_source
+from .frontend import compile_source, CompileError
+from ail_errors import err
 from .sema import analyze
 from .codegen import Emitter
-
-
-class CompileError(Exception):
-    pass
 
 
 def resolve_import(rel):
@@ -52,7 +49,7 @@ class Project:
             with open(path, encoding="utf-8") as f:
                 source = f.read()
         except OSError as exc:
-            raise CompileError(f"无法读取 {path}: {exc}")
+            raise CompileError(err("E150", path=path, exc=exc))
 
         program = compile_source(source)
         info = analyze(program)
@@ -61,8 +58,11 @@ class Project:
         for imp in info.imports:
             resolved = resolve_import(imp.rel)
             if resolved is None:
+                if info.has_try:
+                    import_map[id(imp)] = {"kind": "ail_missing", "rel": imp.rel}
+                    continue
                 raise CompileError(
-                    f"找不到 import 文件 {imp.rel!r}（在 {path} 里）")
+                    err("E151", rel=repr(imp.rel), path=path))
             if resolved.endswith(".py"):
                 import_map[id(imp)] = {"kind": "py", "rel": imp.rel}
                 if resolved not in self.py_imports:

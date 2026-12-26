@@ -1,0 +1,162 @@
+type:"error"
+# AIL 错误信息配置：错误码 = 模板文本（代码里只写错误码，显示时自动替换）
+# 模板占位符用 {name}；换行写 \n。显示时会自动在前面加 [错误码]。
+
+# ===== 入口 / 通用 =====
+E001 = 运行错误: {msg}
+E002 = 运行已中断
+E003 = 无法读取输入
+E004 = 找不到文件: {path}
+E005 = 用法: python main.py -src <文件>
+E006 = 未定义类: {name}
+E007 = 类定义格式错误: {stmt}
+E008 = bool/signal 格式错误: {stmt}
+E009 = 未定义 bool 变量: {name}
+
+# ===== runtime.py =====
+E010 = 语句处理器 {head} 已被 {old} 注册，不能再被 {new} 覆盖
+E011 = 未注册类函数处理器: {stmt}
+E012 = 未注册类成员处理器: {stmt}
+E013 = 未注册下标赋值处理器: {stmt}
+E014 = 未注册成员赋值处理器: {stmt}
+E015 = 未注册赋值处理器: {stmt}
+E016 = 未知语句: {stmt}
+
+# ===== advanced_syntax.py =====
+E020 = 0不能被除
+E021 = 多余）
+E022 = 缺少 )
+E023 = 未定义变量: {name}
+E024 = 数组不完整: {tokens}
+E025 = 下标目标错误: {tokens}
+E026 = {name} 不能下标访问: {tokens}
+E027 = 下标越界: {name}[{index}]
+E028 = 空表达式
+E029 = 括号不配对: {tokens}
+E030 = 无法求值: {tokens}
+E031 = 表达式不完整
+E032 = 不能比较字符串和数字: {tokens}
+E033 = 格式错误: {stmt}
+E034 = else 不能单独使用: {stmt}
+E035 = if 之后只能是 else: {rest}
+E036 = else 格式错误: {rest}
+E037 = for 格式错误: {stmt}
+E038 = print 格式错误: {stmt}
+E039 = input 格式错误: {stmt}
+E040 = 成员声明太短: {stmt}
+E041 = 未知类型: {typ}
+E042 = 类函数缺少参数: {stmt}
+E043 = 类函数缺少 body: {stmt}
+E044 = 未定义类: {name}
+E045 = 无法赋值: {value}
+E046 = {name} 不是数组，不能下标赋值
+E047 = 第 {i} 层没有 forward 方法
+E048 = 未定义函数: {name}
+E049 = {name} 需要 1 个参数，但没有可用的上一个函数返回值
+E050 = {name} 需要 {count} 个参数，给了 {given}
+E051 = def 缺少参数列表: {stmt}
+E052 = def 缺少 body: {stmt}
+E053 = 未知 @ 修饰: {stmt}
+
+# ===== ail_import.py =====
+E056 = import 格式错误: {stmt}
+E057 = import 路径要用字符串: {stmt}
+E058 = import as 缺少名字: {stmt}
+E059 = import 未知修饰: {stmt}
+
+# ===== ailrt.py =====
+E060 = 列表字面量只能出现在声明/赋值右侧
+E061 = 一元负号只支持整个表达式为 -数字
+E062 = 无法读取成员: {member}
+E063 = 无法赋值成员: {member}
+E064 = 无法读取: {path}
+E065 = 下标越界: [{i}]
+E066 = 不能下标访问: {type}
+E067 = 不是数组，不能下标赋值
+
+# ===== tools.py =====
+E070 = 多余的 {close_char}
+E071 = 缺少 {close_char}
+E072 = 位置 {start} 不是 {open_char}: {tokens}
+E073 = 缺少 {close_char}: {tokens}
+
+# ===== nn / package =====
+E074 = &layer_auto 缺少名字: {stmt}
+E075 = 未知 & 标记: {stmt}
+E076 = layer_auto 块缺少 &layer_auto 标记: {stmt}
+E077 = layer_auto 缺少 body: {stmt}
+E079 = 参数 {name} 既未在类中定义，也无默认值
+E080 = Unknown metric: {metric}
+
+# ===== ailc/frontend.py =====
+E100 = mode 格式错误
+E101 = train 声明格式错误
+E102 = print 格式错误
+E103 = input 格式错误
+E104 = len 格式错误
+E105 = else 不能单独使用
+E106 = save 格式错误
+E107 = 无法识别的语句: {stmt}
+E108 = {kind} 声明格式错误
+E109 = 非法变量名: {name}
+E110 = string 声明的值必须是字符串
+E111 = int 声明的值不是数字
+E112 = float 声明的值不是数字
+E113 = 类成员声明太短
+E114 = 类 int 成员的值不是数字
+E115 = 类 float 成员的值不是数字
+E116 = 类 string 成员的值必须是字符串
+E117 = 未知的类成员类型: {kind}
+E118 = 类函数定义不完整
+E119 = def 定义不完整
+E120 = 缺少参数列表
+E121 = 非法参数名: {name}
+E122 = 下标赋值格式错误
+E123 = 成员赋值格式错误
+E124 = if 缺少 {
+E125 = if 之后只能是 else
+E126 = while 缺少 {
+E127 = while 缺少 }
+E128 = for 缺少 {
+E129 = for 头部格式错误
+E130 = for 变量名非法
+E131 = 未知的 @ 修饰
+E132 = & 标记缺少名字
+E133 = layer 块为空
+E134 = layer 行必须是两个整数
+E135 = import 格式错误
+E136 = import 路径必须是字符串
+E137 = import as 缺少名字
+E138 = import 未知修饰
+E139 = 空表达式
+E140 = 表达式有多余 token: {rest}
+E141 = 期望 {expected}，实际 {actual}
+E142 = 函数参数格式错误: {rest}
+E143 = 表达式意外结束
+E144 = 列表/数组格式错误: {rest}
+E145 = 无法解析的 token: {tok}
+
+# ===== ailc/driver.py / codegen.py =====
+E150 = 无法读取 {path}: {exc}
+E151 = 找不到 import 文件 {rel}（在 {path} 里）
+E152 = &layer_auto 缺少名字
+E153 = 未知 & 标记: {kind}
+E154 = 调用语句解析失败
+E155 = 未处理的语句: {name}
+E156 = import 未解析: {rel}
+E157 = 未知声明类型: {kind}
+E158 = 未处理的表达式: {name}
+E159 = 字符串拼接里出现了不支持的子表达式
+
+# ===== ailc/build.py / __main__.py =====
+E160 = 打包后的 ailc 生成 exe 需要外部 Python 来执行 Cython/PyInstaller：\n  1) 安装 Python 3.14 并加入 PATH；或\n  2) 设置环境变量 AIL_PYTHON=python.exe 的完整路径。\n若目标机完全不装 Python，请改用 `ailc build --py` 输出 Python 源码包。
+E161 = 找不到 Cython。请 pip install cython，或设置环境变量 AIL_CYTHON_LIBS 指向包含 Cython 的目录。
+E162 = Cython 扩展编译失败（需要 Cython + gcc/MSVC 构建工具）
+E163 = 打包编译器需要 PyInstaller：pip install pyinstaller
+E164 = --out 缺少目录
+E165 = 缺少 .ail 文件
+E166 = 编译错误: {msg}
+E167 = 构建失败: {msg}
+E168 = 未安装 PyInstaller，已生成 .pyd 与 app.py；可手动执行 PyInstaller 打包
+E169 = PyInstaller 打包失败
+E170 = PyInstaller 打包编译器失败

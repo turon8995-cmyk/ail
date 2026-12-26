@@ -2,6 +2,7 @@ import os
 import shutil
 import subprocess
 import sys
+from ail_errors import err, install_dir
 
 
 # ---------------- 路径 / 外部 Python ----------------
@@ -30,12 +31,7 @@ def python_exe():
         or shutil.which("python.exe") or shutil.which("python3.exe")
     if found:
         return found
-    raise RuntimeError(
-        "打包后的 ailc 生成 exe 需要外部 Python 来执行 Cython/PyInstaller：\n"
-        "  1) 安装 Python 3.14 并加入 PATH；或\n"
-        "  2) 设置环境变量 AIL_PYTHON=python.exe 的完整路径。\n"
-        "若目标机完全不装 Python，请改用 `ailc build --py` 输出 Python 源码包。"
-    )
+    raise RuntimeError(err("E160"))
 
 
 def _candidate_pylibs():
@@ -111,9 +107,7 @@ def write_setup(out_dir, module_names):
 def build_cython(out_dir, module_names, verbose=True):
     py = python_exe()
     if not getattr(sys, "frozen", False) and not ensure_cython():
-        raise RuntimeError(
-            "找不到 Cython。请 pip install cython，"
-            "或设置环境变量 AIL_CYTHON_LIBS 指向包含 Cython 的目录。")
+        raise RuntimeError(err("E161"))
     setup_path = os.path.abspath(write_setup(out_dir, module_names))
     proc = subprocess.run([py, setup_path],
                           cwd=out_dir, env=_env_with_cython(),
@@ -121,7 +115,7 @@ def build_cython(out_dir, module_names, verbose=True):
     if proc.returncode != 0:
         if not verbose:
             sys.stderr.write((proc.stdout or "") + (proc.stderr or ""))
-        raise RuntimeError("Cython 扩展编译失败（需要 Cython + gcc/MSVC 构建工具）")
+        raise RuntimeError(err("E162"))
     return True
 
 
@@ -157,11 +151,12 @@ def build_exe(project, out_dir, runtime_dir_path, pause=None, onefile=False):
     launcher = os.path.abspath(os.path.join(out_dir, "app.py"))
     with open(launcher, "w", encoding="utf-8") as f:
         f.write("# 由 ailc 生成：入口启动器\n")
-        f.write("import os\nimport sys\nimport traceback\n\n")
+        f.write("import os\nimport sys\n\n")
         f.write("_here = os.path.dirname(os.path.abspath(sys.argv[0]))\n")
         f.write("for _p in (_here, os.getcwd()):\n")
         f.write("    if _p not in sys.path:\n")
         f.write("        sys.path.insert(0, _p)\n\n")
+        f.write("from ail_errors import err, format_exc\n\n")
         f.write(f'_PAUSE_MODE = "{mode}"\n\n')
         f.write("def _ail_pause():\n")
         f.write("    try:\n")
@@ -179,16 +174,18 @@ def build_exe(project, out_dir, runtime_dir_path, pause=None, onefile=False):
             f.write(f"    import {name}  # noqa: F401\n")
         f.write("except SystemExit:\n")
         f.write("    raise\n")
-        f.write("except BaseException:\n")
-        f.write("    traceback.print_exc()\n")
+        f.write("except KeyboardInterrupt:\n")
+        f.write('    print("\\n" + err("E002"), file=sys.stderr)\n')
+        f.write("    _status = 1\n")
+        f.write("except BaseException as _exc:\n")
+        f.write('    print(err("E001", msg=format_exc(_exc)), file=sys.stderr)\n')
         f.write("    _status = 1\n\n")
         f.write("_ail_pause()\n")
         f.write("if _status:\n")
         f.write("    raise SystemExit(_status)\n")
 
     if not _pyinstaller_available():
-        print("未安装 PyInstaller，已生成 .pyd 与 app.py；"
-              "可手动执行 PyInstaller 打包", file=sys.stderr)
+        print(err("E168"), file=sys.stderr)
         return 1
 
     work = os.path.abspath(os.path.join(out_dir, "pyi_work"))
@@ -204,6 +201,7 @@ def build_exe(project, out_dir, runtime_dir_path, pause=None, onefile=False):
         "--workpath", work,
         "--specpath", spec,
         "--hidden-import", "ailrt",
+        "--hidden-import", "ail_core",
         "--hidden-import", "numpy",
     ]
     for name in project.module_names:
@@ -218,7 +216,7 @@ def build_exe(project, out_dir, runtime_dir_path, pause=None, onefile=False):
 
     proc = subprocess.run(args, cwd=out_dir)
     if proc.returncode != 0:
-        print("PyInstaller 打包失败", file=sys.stderr)
+        print(err("E169"), file=sys.stderr)
         return proc.returncode
 
     from . import export as exportmod
@@ -230,6 +228,10 @@ def build_exe(project, out_dir, runtime_dir_path, pause=None, onefile=False):
         target = os.path.join(target_dir, "ailapp.exe")
 
     # 把 AIL import 的 .py/.ail 按相对路径复制到 exe 旁边/目录里（递归、去注释）。
+    cfg_src = os.path.join(install_dir(), "config")
+    if os.path.isdir(cfg_src):
+        shutil.copytree(cfg_src, os.path.join(target_dir, "config"),
+                        dirs_exist_ok=True)
     exported = exportmod.export_sources(project, target_dir,
                                         getattr(project, "root", None))
     if exported:
@@ -238,16 +240,11 @@ def build_exe(project, out_dir, runtime_dir_path, pause=None, onefile=False):
     return 0
 
 
-def build_compiler(out_dir="build/compiler"):
-    """把 ailc 打包成 onedir 的 ailc.exe（含 ailrt.py，可选 vendor 里的 Cython）。"""
+def build_compiler(out_dir="build/compiler", names=("ailc", "ail")):
+    """把编译器打包成 onedir 的 ailc.exe / ail.exe（含 ailrt.py、ail_core.py、可选 vendor/Cython）。"""
     py = python_exe()
     out_dir = os.path.abspath(out_dir)
     os.makedirs(out_dir, exist_ok=True)
-    entry = os.path.join(out_dir, "_ailc_entry.py")
-    with open(entry, "w", encoding="utf-8") as f:
-        f.write("import sys\n")
-        f.write("from ailc.__main__ import main\n")
-        f.write("sys.exit(main())\n")
 
     root = runtime_dir()
     if getattr(sys, "frozen", False):
@@ -256,26 +253,39 @@ def build_compiler(out_dir="build/compiler"):
 
     check = subprocess.run([py, "-c", "import PyInstaller"], capture_output=True)
     if check.returncode != 0:
-        raise RuntimeError("打包编译器需要 PyInstaller：pip install pyinstaller")
+        raise RuntimeError(err("E163"))
 
     ailrt_path = os.path.join(root, "ailrt.py")
-    args = [
-        py, "-m", "PyInstaller",
-        "--onedir", "--noconfirm", "--name", "ailc",
-        "--paths", root,
-        "--distpath", os.path.join(out_dir, "dist"),
-        "--workpath", os.path.join(out_dir, "work"),
-        "--specpath", os.path.join(out_dir, "spec"),
-        "--add-data", f"{ailrt_path}{os.pathsep}.",
-        entry,
-    ]
+    ail_core_path = os.path.join(root, "ail_core.py")
+    ail_errors_path = os.path.join(root, "ail_errors.py")
     vendor_src = os.path.join(root, "_scratch", "toolchain", "pylibs")
-    if os.path.isdir(vendor_src):
-        args += ["--add-data", f"{vendor_src}{os.pathsep}vendor"]
-    proc = subprocess.run(args, cwd=out_dir)
-    if proc.returncode != 0:
-        print("PyInstaller 打包编译器失败", file=sys.stderr)
-        return 1
-    exe = os.path.join(out_dir, "dist", "ailc", "ailc.exe")
-    print(exe)
+    cfg_src = os.path.join(install_dir(), "config")
+    for name in names:
+        entry = os.path.join(out_dir, f"_{name}_entry.py")
+        with open(entry, "w", encoding="utf-8") as f:
+            f.write("import sys\n")
+            f.write("from ailc.__main__ import main\n")
+            f.write("sys.exit(main())\n")
+        args = [
+            py, "-m", "PyInstaller",
+            "--onedir", "--noconfirm", "--name", name,
+            "--paths", root,
+            "--distpath", os.path.join(out_dir, "dist"),
+            "--workpath", os.path.join(out_dir, "work"),
+            "--specpath", os.path.join(out_dir, "spec"),
+            "--add-data", f"{ailrt_path}{os.pathsep}.",
+            "--add-data", f"{ail_core_path}{os.pathsep}.",
+            "--add-data", f"{ail_errors_path}{os.pathsep}.",
+            entry,
+        ]
+        if os.path.isdir(vendor_src):
+            args += ["--add-data", f"{vendor_src}{os.pathsep}vendor"]
+        proc = subprocess.run(args, cwd=out_dir)
+        if proc.returncode != 0:
+            print(err("E170"), file=sys.stderr)
+            return 1
+        if os.path.isdir(cfg_src):
+            shutil.copytree(cfg_src, os.path.join(out_dir, "dist", name, "config"),
+                            dirs_exist_ok=True)
+        print(os.path.join(out_dir, "dist", name, name + ".exe"))
     return 0

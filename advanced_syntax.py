@@ -3,9 +3,12 @@ import sys
 from attributes import *
 from base_syntax import merge_dotted, split_statements,split_args
 from tools import *
-from runtime import register, execute
+from runtime import register, execute, run_stmt
 from py_import import call_python
 from nn.nn_state import *
+from ail_errors import err
+import ail_core as core
+import attributes as pa
 
 _STRING_FULL = re.compile(r'"[^"]*"')
 _NUMBER_FULL = re.compile(r'\d+\.?\d*')
@@ -34,7 +37,7 @@ def num(nums):
             if t[i] in ("*", "/") and 0 < i < len(t) - 1:
                 a = float(t[i-1]); b = float(t[i+1])
                 if t[i] == "/" and b == 0:
-                    raise ZeroDivisionError("0不能被除")
+                    raise ZeroDivisionError(err("E020"))
                 r = a * b if t[i] == "*" else a / b
                 t[i-1:i+2] = [str(r)]
                 i = max(i - 1, 0)
@@ -48,7 +51,7 @@ def num(nums):
             stack.append(i); i += 1
         elif token[i] == ")":
             if not stack:
-                raise SyntaxError("多余）")
+                raise SyntaxError(err("E021"))
             left = stack.pop()
             inner = token[left+1:i]
             token[left:i+1] = one(inner)
@@ -56,7 +59,7 @@ def num(nums):
         else:
             i += 1
     if stack:
-        raise SyntaxError("缺少 )")
+        raise SyntaxError(err("E022"))
     return one(token)
 #是字符串
 def is_string_token(t):
@@ -74,14 +77,14 @@ def eval_string(tokens):
         else:
             v = get_value(TYPE_dictionary, t)
             if v is None:
-                raise NameError(f"未定义变量: {t}")
+                raise NameError(err("E023", name=t))
             parts.append(str(v))
     return "".join(parts)
 
 def literal(tokens):
     open_ch, close_ch = ("[", "]") if tokens[0] == "[" else ("{", "}")
     if tokens[-1] != close_ch:
-        raise SyntaxError(f"数组不完整: {tokens}")
+        raise SyntaxError(err("E024", tokens=tokens))
     inner = tokens[1:-1]
     if not inner:
         return []
@@ -93,7 +96,7 @@ def _eval_index(tokens):
     while i < len(tokens):
         if tokens[i] == "[":
             if i == 0 or _DOTTED_FULL.fullmatch(tokens[i-1]) is None:
-                raise SyntaxError(f"下标目标错误: {tokens}")
+                raise SyntaxError(err("E025", tokens=tokens))
             end = find_matching(tokens, i, "[", "]")
             name = tokens[i-1]
             index = eval_expr(tokens[i+1:end])
@@ -101,11 +104,11 @@ def _eval_index(tokens):
             if isinstance(value, str) and value.startswith("@inst") and value[5:].isdigit():
                 value = pa.INSTANCE_STORE.get(int(value[5:]))
             if not isinstance(value, (list, str)):
-                raise TypeError(f"{name} 不能下标访问: {tokens}")
+                raise TypeError(err("E026", name=name, tokens=tokens))
             try:
                 item = value[int(float(index))]
             except IndexError:
-                raise IndexError(f"下标越界: {name}[{index}]")
+                raise IndexError(err("E027", name=name, index=index))
             tokens = tokens[:i-1] + _value_token(item) + tokens[end+1:]
             i = 0
             continue
@@ -130,10 +133,123 @@ def _list_tokens(items):
     return out
 
 
+def _is_callable_name(name):
+    if name in FUNCTION_dictionary or name in BUILTIN_FUNCTIONS:
+        return True
+    if name == "callback":
+        return True
+    if name.endswith(".init") or callable_method(name):
+        return True
+    if name in core.CLASSES or name in core.COLLECTIONS:
+        return True
+    if "." in name:
+        head, method = name.rsplit(".", 1)
+        if method in ("run", "get", "id", "with", "new"):
+            return True
+        if head in core.CLASSES or head in core.COLLECTIONS:
+            return True
+        if core.collection_func(head, method) is not None or core.find_func(
+                core.get_class(head), method) is not None:
+            return True
+        obj = core.get_instance(head)
+        if obj is not None and core.find_func(obj, method) is not None:
+            return True
+    cur = core.current_instance()
+    if cur is not None and core.find_func(cur, name) is not None:
+        return True
+    return False
+
+
+def _eval_amp_expr(tokens):
+    """表达式里的 &：&类 / &实例 / &类.run() / &实例.get(...) 等。"""
+    import ail_scene
+    toks = list(tokens)
+    if not toks:
+        raise SyntaxError(err("E007", stmt="&"))
+    first = toks[0]
+    parts = first.split(".")
+    base = parts[0]
+    rest = toks[1:]
+    methods = [(m, None) for m in parts[1:]]
+    i = 0
+    while i < len(rest):
+        t = rest[i]
+        if t == "(":
+            end = find_matching(rest, i, "(", ")")
+            args = split_args(rest[i + 1:end])
+            vals = [_call_arg(a) for a in args]
+            if methods and methods[-1][1] is None:
+                methods[-1] = (methods[-1][0], vals)
+            else:
+                methods.append(("__call__", vals))
+            i = end + 1
+        elif t == ".":
+            if i + 1 < len(rest):
+                methods.append((rest[i + 1], None))
+                i += 2
+            else:
+                i += 1
+        else:
+            i += 1
+    obj = None
+    if base in core.CLASSES:
+        cls = core.CLASSES[base]
+        obj = cls.instances.get(cls.latest_id) if cls.latest_id is not None else cls
+    if obj is None:
+        obj = get_value(TYPE_dictionary, base)
+    if obj is None:
+        if base == "exit":
+            return ail_scene.run_exit_statement([], terminate=False)
+        raise NameError(err("E006", name=base))
+    for m, vals in methods:
+        if m is None:
+            continue
+        if m == "run":
+            inst = obj
+            if isinstance(inst, core.AilClass):
+                inst = inst.instances.get(inst.latest_id)
+            return ail_scene._run_instance(inst, None)
+        if m == "get":
+            return vals[0] if vals else obj
+        if m == "with":
+            if vals and isinstance(obj, (core.AilClass, core.AilInstance)):
+                obj.parent = vals[0]
+            continue
+        if m == "id":
+            continue
+        if m == "new":
+            if isinstance(obj, core.AilClass):
+                obj = core.ensure_instance(obj, vals[0] if vals and isinstance(vals[0], (int, float)) else 0)
+                continue
+        if m == "__call__":
+            if isinstance(obj, core.AilClass):
+                if vals and isinstance(vals[0], (int, float)):
+                    obj = core.ensure_instance(obj, int(vals[0]))
+                else:
+                    obj = core.ensure_instance(obj, obj.latest_id if obj.latest_id is not None else 0)
+            continue
+        if isinstance(obj, (core.AilInstance, core.AilClass)):
+            f = core.find_func(obj, m)
+            if f is not None:
+                obj = call_function(f"{base}.{m}", vals or [])
+                continue
+            e = core.find_member(obj, m)
+            if e is not None:
+                obj = e.get("value")
+                continue
+        if m in ("i", "add"):
+            obj = call_function(f"{base}.{m}", vals or [])
+            continue
+    return obj
+
+
 def eval_expr(tokens):
     tokens = merge_dotted(tokens)
     if not tokens:
-        raise SyntaxError("空表达式")
+        raise SyntaxError(err("E028"))
+
+    if tokens[0] == "&":
+        return _eval_amp_expr(tokens[1:])
 
     if len(tokens) == 2 and tokens[0] == "-":
         return -eval_expr(tokens[1:])
@@ -149,10 +265,7 @@ def eval_expr(tokens):
         while i < len(tokens):
             if (i + 1 < len(tokens) and tokens[i+1] == "("
                     and _DOTTED_FULL.fullmatch(tokens[i]) is not None
-                    and (tokens[i] in FUNCTION_dictionary
-                         or tokens[i] in BUILTIN_FUNCTIONS
-                         or tokens[i].endswith(".init")
-                         or callable_method(tokens[i]))):
+                    and _is_callable_name(tokens[i])):
                 # 找配对 )
                 depth = 0
                 j = i + 1
@@ -165,7 +278,7 @@ def eval_expr(tokens):
                             break
                     j += 1
                 if depth != 0:
-                    raise SyntaxError(f"括号不配对: {tokens}")
+                    raise SyntaxError(err("E029", tokens=tokens))
 
                 arg_tokens = tokens[i+2:j]
                 args = split_args(arg_tokens)
@@ -188,7 +301,7 @@ def eval_expr(tokens):
                 else:
                     tokens = tokens[:i] + [str(result)] + tokens[j+1:]
                 if tokens == before:
-                    raise SyntaxError(f"无法求值: {tokens}")
+                    raise SyntaxError(err("E030", tokens=tokens))
                 found = True
                 break
             else:
@@ -213,17 +326,21 @@ def eval_expr(tokens):
     if any(is_string_token(t) for t in tokens):
         return eval_string(tokens)
 
+    # 单个未解析的标识符就是未定义变量（与编译版 ailrt 的 E023 对齐）
+    if len(tokens) == 1 and _DOTTED_FULL.fullmatch(tokens[0]):
+        raise NameError(err("E023", name=tokens[0]))
+
     result = num(tokens)
     if not result:
-        raise SyntaxError(f"无法求值: {tokens}")
+        raise SyntaxError(err("E030", tokens=tokens))
     try:
         return float(result[0])
     except ValueError:
-        raise SyntaxError(f"无法求值: {tokens}")
+        raise SyntaxError(err("E030", tokens=tokens))
 def _cmp_value(tokens):
     tokens = [t for t in tokens if t]
     if not tokens:
-        raise SyntaxError("表达式不完整")
+        raise SyntaxError(err("E031"))
     if any(is_string_token(t) for t in tokens):
         return eval_string(tokens)
     if tokens[0] in ("[", "{"):
@@ -231,8 +348,55 @@ def _cmp_value(tokens):
     return float(num(tokens)[0])
 
 
+def _split_condition_word(tokens, word):
+    out, cur, depth = [], [], 0
+    for t in tokens:
+        if t in ("(", "[", "{"):
+            depth += 1
+        elif t in (")", "]", "}"):
+            depth -= 1
+        if t == word and depth == 0:
+            out.append(cur)
+            cur = []
+        else:
+            cur.append(t)
+    out.append(cur)
+    return out
+
+
+def _cmp_equal(left, right):
+    if isinstance(left, str) or isinstance(right, str):
+        return left == right
+    return float(left) == float(right)
+
+
 def eval_condition(tokens):
     tokens = merge_dotted(tokens)
+    while tokens and tokens[0] == "(" and _matching_outer_paren(tokens):
+        tokens = tokens[1:-1]
+    # 简写 left = 9 or 8 必须先在 or 拆分前处理
+    if "=" in tokens and not any(op in tokens for op in ("==", "!=", ">=", "<=")):
+        i = tokens.index("=")
+        left = tokens[:i]
+        right = tokens[i + 1:]
+        lv = _cmp_value(resolve_expr(left))
+        opts = _split_condition_word(right, "or")
+        for opt in opts:
+            if not opt:
+                continue
+            rv = _cmp_value(resolve_expr(opt))
+            if _cmp_equal(lv, rv):
+                return True
+        return False
+    # or / and / not
+    parts = _split_condition_word(tokens, "or")
+    if len(parts) > 1:
+        return any(eval_condition(p) for p in parts)
+    parts = _split_condition_word(tokens, "and")
+    if len(parts) > 1:
+        return all(eval_condition(p) for p in parts)
+    if tokens and tokens[0] == "not":
+        return not eval_condition(tokens[1:])
 
     for op in ("==", "!=", ">=", "<=", ">", "<"):
         if op in tokens:
@@ -242,7 +406,7 @@ def eval_condition(tokens):
             if op in (">", "<", ">=", "<="):
                 if isinstance(left, str) or isinstance(right, str):
                     if not (isinstance(left, str) and isinstance(right, str)):
-                        raise SyntaxError(f"不能比较字符串和数字: {tokens}")
+                        raise SyntaxError(err("E032", tokens=tokens))
                 else:
                     left, right = float(left), float(right)
             return {
@@ -258,11 +422,25 @@ def eval_condition(tokens):
     if isinstance(value, str):
         return bool(value)
     return bool(value)
+
+
+def _matching_outer_paren(tokens):
+    if not tokens or tokens[0] != "(" or tokens[-1] != ")":
+        return False
+    depth = 0
+    for i, t in enumerate(tokens):
+        if t == "(":
+            depth += 1
+        elif t == ")":
+            depth -= 1
+            if depth == 0 and i != len(tokens) - 1:
+                return False
+    return depth == 0
 #语法
 @register("len")
 def handle_len(stmt):
     if len(stmt) < 3 or stmt[1] != "(" or stmt[-1] != ")":
-        raise SyntaxError(f"格式错误: {stmt}")
+        raise SyntaxError(err("E033", stmt=stmt))
     inner = stmt[2:-1]
     if any(is_string_token(t) for t in inner):
         s = eval_string(inner)
@@ -271,7 +449,7 @@ def handle_len(stmt):
     return None
 def _handle_decl(stmt):
     if len(stmt) < 3:
-        raise SyntaxError(f"格式错误: {stmt}")
+        raise SyntaxError(err("E033", stmt=stmt))
     head = stmt[0]
     name, raw = stmt[1], stmt[2]
     if head == "int":
@@ -296,7 +474,7 @@ for _t in ("int", "float", "string","list"):
     register(_t)(_handle_decl)
 @register("else")
 def handle_else(stmt):
-    raise SyntaxError(f"else 不能单独使用: {stmt}")
+    raise SyntaxError(err("E034", stmt=stmt))
 @register("if")
 def handle_if(stmt):
     brace = stmt.index("{")
@@ -314,9 +492,9 @@ def _run_else(rest):
     if not rest:
         return None
     if rest[0] != "else":
-        raise SyntaxError(f"if 之后只能是 else: {rest}")
+        raise SyntaxError(err("E035", rest=rest))
     if len(rest) < 3 or rest[1] != "{":
-        raise SyntaxError(f"else 格式错误: {rest}")
+        raise SyntaxError(err("E036", rest=rest))
     return _run_block(rest[2:-1])
 
 
@@ -333,8 +511,9 @@ def _prepare_block(tokens):
 
 
 def _run_prepared(stmts):
+    from runtime import run_stmt
     for sub in stmts:
-        r = execute(sub)
+        r = run_stmt(sub)
         if r is not None:
             return r
     return None
@@ -347,7 +526,7 @@ def handle_for(stmt):
     brace = stmt.index("{")
     header = stmt[1:brace]
     if len(header) < 3:
-        raise SyntaxError(f"for 格式错误: {stmt}")
+        raise SyntaxError(err("E037", stmt=stmt))
     var = header[0]
     start = eval_expr(header[1:-1])
     end = eval_expr(header[-1:])
@@ -401,7 +580,7 @@ def handle_while(stmt):
 @register("print")
 def handle_print(stmt):
     if len(stmt) < 3 or stmt[1] != "(" or stmt[-1] != ")":
-        raise SyntaxError(f"print 格式错误: {stmt}")
+        raise SyntaxError(err("E038", stmt=stmt))
     expr = stmt[2:-1]
     if not expr:
         sys.stdout.write("\n")
@@ -420,14 +599,14 @@ def _show(value):
 @register("input")
 def handle_input(stmt):
     if len(stmt) < 3 or stmt[1] != "(" or stmt[-1] != ")":
-        raise SyntaxError(f"input 格式错误: {stmt}")
+        raise SyntaxError(err("E039", stmt=stmt))
     expr = stmt[2:-1]
     value = BUILTIN_FUNCTIONS["input"]() if not expr else eval_expr(expr)
     return value
 @register("__class_member__")
 def handle_class_member(stmt):
     if len(stmt) < 5:
-        raise SyntaxError(f"成员声明太短: {stmt}")
+        raise SyntaxError(err("E040", stmt=stmt))
     class_name, typ, member, raw = stmt[0], stmt[2], stmt[3], stmt[4]
     if typ == "int":
         value = int(float(raw))
@@ -441,7 +620,7 @@ def handle_class_member(stmt):
     elif typ == "string":
         value = raw.strip('"')
     else:
-        raise SyntaxError(f"未知类型: {typ}")
+        raise SyntaxError(err("E041", typ=typ))
     CLASS_dictionary.setdefault(class_name, {})[member] = {
         "type": typ, "value": value,
     }
@@ -452,13 +631,13 @@ def handle_class_def(stmt):
     body = stmt[2:]
     paren = extract_groups(body, "(", ")")
     if not paren:
-        raise SyntaxError(f"类函数缺少参数: {stmt}")
+        raise SyntaxError(err("E042", stmt=stmt))
     _, _, params_tokens = paren[0]
     params = [p for p in params_tokens if p != ","]
 
     braces = extract_groups(body, "{", "}")
     if not braces:
-        raise SyntaxError(f"类函数缺少 body: {stmt}")
+        raise SyntaxError(err("E043", stmt=stmt))
     _, _, func_body = braces[-1]
 
     name = stmt[3]
@@ -476,7 +655,7 @@ def handle_class_def(stmt):
 
 def instance_of(class_name):
     if class_name not in CLASS_dictionary:
-        raise NameError(f"未定义类: {class_name}")
+        raise NameError(err("E044", name=class_name))
     out = {}
     for member, entry in CLASS_dictionary[class_name].items():
         if entry.get("type") == "def":
@@ -501,6 +680,9 @@ def handle_assign(stmt):
             isinstance(v, dict) and "value" in v for v in value.values()):
         pa.INSTANCE_STORE[id(value)] = value
         value = f"@inst{id(value)}"
+    if name in core.BOOLS:
+        core.BOOLS[name]["value"] = bool(value)
+        return None
     for typ, table in TYPE_dictionary.items():
         if name in table:
             table[name] = value
@@ -518,6 +700,15 @@ def handle_member_assign(stmt):
     inst = get_value(TYPE_dictionary, obj)
     if isinstance(inst, str) and inst.startswith("@inst") and inst[5:].isdigit():
         inst = pa.INSTANCE_STORE.get(int(inst[5:]))
+    if isinstance(inst, (core.AilInstance, core.AilClass)):
+        core.set_attr(inst, member, value)
+        return None
+    if obj in core.CLASSES and core.CLASSES[obj] is not None:
+        core.set_attr(core.CLASSES[obj], member, value)
+        return None
+    if obj in core.COLLECTIONS:
+        core.set_attr(obj, member, value)
+        return None
     if isinstance(inst, dict) and member in inst:
         if isinstance(inst[member], dict) and "value" in inst[member]:
             inst[member]["value"] = value
@@ -528,7 +719,7 @@ def handle_member_assign(stmt):
     if obj in CLASS_dictionary and member in CLASS_dictionary[obj]:
         CLASS_dictionary[obj][member]["value"] = value
         return None
-    raise NameError(f"无法赋值: {stmt}")
+    raise NameError(err("E045", value=stmt))
 @register("__index_assign__")
 def handle_index_assign(stmt):
     from tools import find_matching
@@ -540,11 +731,11 @@ def handle_index_assign(stmt):
     if isinstance(target, str) and target.startswith("@inst") and target[5:].isdigit():
         target = pa.INSTANCE_STORE.get(int(target[5:]))
     if not isinstance(target, list):
-        raise TypeError(f"{name} 不是数组，不能下标赋值")
+        raise TypeError(err("E046", name=name))
     try:
         target[index] = value
     except IndexError:
-        raise IndexError(f"下标越界: {name}[{index}]")
+        raise IndexError(err("E027", name=name, index=index))
     return None
 
 import attributes as pa
@@ -604,7 +795,7 @@ def forward_network(net, x=None):
     for i, layer in enumerate(net):
         activate = i != len(net) - 1
         if not hasattr(layer, "forward"):
-            raise TypeError(f"第 {i} 层没有 forward 方法")
+            raise TypeError(err("E047", i=i))
         x = layer.forward(x, activate)
     return x.tolist()
 
@@ -630,7 +821,7 @@ def _instantiate(class_path, args):
     elif class_path in CLASS_dictionary:
         return instance_of(class_path)
 
-    raise NameError(f"未定义类: {class_path}")
+    raise NameError(err("E044", name=class_path))
 
 
 def _shape_rows(name):
@@ -641,29 +832,16 @@ def _shape_rows(name):
     return ld.get(name)
 
 
-def call_function(name, args):
+def _decorator_target(decorator):
+    if not decorator:
+        return None
+    if isinstance(decorator, (tuple, list)) and len(decorator) >= 2:
+        return decorator[1]
+    return None
+
+
+def _call_entry(fn, args, name, instance_ctx=None):
     global last_value
-    if name.endswith(".init"):
-        result = _instantiate(name[:-5], args)
-        pa.last_value = result
-        pa.last_return[name] = result
-        return result
-
-    if "." in name:
-        head, method = name.rsplit(".", 1)
-        target = get_value(TYPE_dictionary, head)
-        if isinstance(target, str) and target.startswith("@inst") and target[5:].isdigit():
-            target = pa.INSTANCE_STORE.get(int(target[5:]))
-        if isinstance(target, list) and method == "forward":
-            result = forward_network(target, args[0] if args else None)
-            pa.last_value = result
-            pa.last_return[name] = result
-            return result
-
-    fn = pa.FUNCTION_dictionary.get(name)
-    if fn is None:
-        raise NameError(f"未定义函数: {name}")
-
     if fn.get("python") is not None:
         result = call_python(fn["python"], args)
         pa.last_value = result
@@ -671,44 +849,183 @@ def call_function(name, args):
         return result
 
     decorator = fn.get("decorator")
+    dec_target = _decorator_target(decorator)
 
-    if not args and len(fn["params"]) == 1:
+    if not args and len(fn.get("params") or []) == 1:
         value = None
-        if decorator:
-            # @名字 / @名字@：无参调用取“名字() 的最近返回值”作参数
-            value = pa.last_return.get(decorator[1])
+        if dec_target:
+            value = pa.last_return.get(dec_target)
         if value is None:
             value = nearest_return(name)
         if value is None:
-            raise TypeError(
-                f"{name} 需要 1 个参数，但没有可用的上一个函数返回值")
+            raise TypeError(err("E049", name=name))
         args = [value]
 
-    params = fn["params"]
-    body   = fn["body"]
+    params = fn.get("params") or []
+    body = fn.get("body")
     if len(params) != len(args):
-        raise TypeError(f"{name} 需要 {len(params)} 个参数，给了 {len(args)}")
+        raise TypeError(err("E050", name=name, count=len(params), given=len(args)))
 
     local = dict(zip(params, args))
     pa.CALL_STACK.append(local)
 
+    ctx = instance_ctx or fn.get("instance")
+    if ctx is None and fn.get("owner"):
+        owner = fn["owner"]
+        if owner in core.CLASSES:
+            ctx = core.CLASSES[owner]
+        elif isinstance(fn.get("collection"), str) and fn.get("collection"):
+            ctx = None
+    pushed = False
+    if ctx is not None or fn.get("collection"):
+        core.push_context(ctx, fn.get("collection") or getattr(ctx, "collection", None) or fn.get("owner"))
+        pushed = True
+
     result = None
     try:
         for sub in fn.get("stmts") or split_statements(body):
-            r = execute(sub)
+            r = run_stmt(sub)
             if r is not None:
                 result = r
                 break
     finally:
+        if pushed:
+            core.pop_context()
         pa.CALL_STACK.pop()
 
     pa.last_value = result
-
-    if decorator and decorator[0] == "@@":
-        pa.last_return[decorator[1]] = result
+    if decorator and isinstance(decorator, (tuple, list)) and decorator[0] == "@@":
+        pa.last_return[dec_target] = result
     pa.last_return[name] = result
-
     return result
+
+
+def _entry_from_stack(name):
+    if pa.CALL_STACK:
+        v = pa.CALL_STACK[-1].get(name)
+        if isinstance(v, dict) and "params" in v and "body" in v:
+            return v
+    return None
+
+
+def call_function(name, args):
+    global last_value
+    if name == "callback":
+        import ail_scene
+        return ail_scene.run_callback()
+    if name.endswith(".init"):
+        result = _instantiate(name[:-5], args)
+        pa.last_value = result
+        pa.last_return[name] = result
+        return result
+
+    # 局部变量里存的函数值（如默认参数 X:i()）
+    local_fn = _entry_from_stack(name)
+    if local_fn is not None:
+        return _call_entry(local_fn, args, name)
+
+    if "." in name:
+        head, method = name.rsplit(".", 1)
+        target = get_value(TYPE_dictionary, head)
+        if isinstance(target, str) and target.startswith("@inst") and target[5:].isdigit():
+            target = pa.INSTANCE_STORE.get(int(target[5:]))
+        if target is None and head in core.CLASSES:
+            cls = core.CLASSES[head]
+            target = cls.instances.get(cls.latest_id) if cls.latest_id is not None else cls
+        if target is None and head in core.COLLECTIONS:
+            target = core.COLLECTIONS[head]
+        if isinstance(target, list) and method == "forward":
+            result = forward_network(target, args[0] if args else None)
+            pa.last_value = result
+            pa.last_return[name] = result
+            return result
+
+        import ail_scene
+        # l.get(&x)：l 还没定义时也能赋值，把它变成目标实例
+        if method == "get" and target is None:
+            val = args[0] if args else None
+            ail_scene.set_var(head, val)
+            pa.last_value = val
+            pa.last_return[name] = val
+            return val
+        # 实例/类方法：run/get/id/with/new
+        if isinstance(target, (core.AilInstance, core.AilClass)):
+            if method == "run":
+                inst = target
+                if isinstance(inst, core.AilClass):
+                    inst = inst.instances.get(inst.latest_id)
+                result = ail_scene._run_instance(inst, None)
+                pa.last_return[name] = result
+                return result
+            if method == "get":
+                val = args[0] if args else target
+                # l.get(&test_2)：把变量 l 覆盖为目标实例
+                ail_scene.set_var(head, val)
+                pa.last_value = val
+                pa.last_return[name] = val
+                return val
+            if method == "id":
+                result = target.id if isinstance(target, core.AilInstance) else target
+                pa.last_value = result
+                pa.last_return[name] = result
+                return result
+            if method == "with":
+                if args:
+                    target.parent = args[0]
+                return target
+            if method == "new":
+                if isinstance(target, core.AilClass):
+                    inst_id = args[0] if args and isinstance(args[0], (int, float)) else 0
+                    inst = core.ensure_instance(target, int(inst_id))
+                    pa.last_value = inst
+                    pa.last_return[name] = inst
+                    return inst
+            f = core.find_func(target, method)
+            if f is not None:
+                return _call_entry(f, args, name, target if isinstance(target, core.AilInstance) else target)
+        # 集合方法
+        if isinstance(target, dict) and "funcs" in target:
+            f = target["funcs"].get(method)
+            if f is not None:
+                return _call_entry(f, args, name)
+        # 类名（尚未实例化）
+        if head in core.CLASSES:
+            f = core.find_func(core.CLASSES[head], method)
+            if f is not None:
+                return _call_entry(f, args, name, core.CLASSES[head])
+        # 类名/集合名 + 方法名（如 X.i 被 merge 成 X.i）
+        if head in core.CLASSES or head in core.COLLECTIONS:
+            fn = pa.FUNCTION_dictionary.get(name)
+            if fn is not None:
+                return _call_entry(fn, args, name, core.CLASSES.get(head))
+        # 实例引用 &x.method 也可能传进来
+        if head in core.CLASSES:
+            pass
+
+    fn = pa.FUNCTION_dictionary.get(name)
+    instance_ctx = None
+    if fn is None:
+        cur = core.current_instance()
+        if cur is not None:
+            fn = core.find_func(cur, name)
+            instance_ctx = cur
+        if fn is None:
+            coll = core.current_collection()
+            if coll:
+                fn = core.collection_func(coll, name)
+        if fn is None and name in core.CLASSES:
+            cls = core.CLASSES[name]
+            if args:
+                inst_id = int(args[0]) if isinstance(args[0], (int, float)) else 0
+            else:
+                inst_id = cls.latest_id if cls.latest_id is not None else 0
+            inst = core.ensure_instance(cls, inst_id)
+            pa.last_value = inst
+            pa.last_return[name] = inst
+            return inst
+    if fn is None:
+        raise NameError(err("E048", name=name))
+    return _call_entry(fn, args, name, instance_ctx)
 @register("def")
 def handle_def(stmt):
     global pending_decorator
@@ -716,13 +1033,13 @@ def handle_def(stmt):
 
     paren_groups = extract_groups(stmt, "(", ")")
     if not paren_groups:
-        raise SyntaxError(f"def 缺少参数列表: {stmt}")
+        raise SyntaxError(err("E051", stmt=stmt))
     _, _, params_tokens = paren_groups[0]
     params = [p for p in params_tokens if p != ","]
 
     brace_groups = extract_groups(stmt, "{", "}")
     if not brace_groups:
-        raise SyntaxError(f"def 缺少 body: {stmt}")
+        raise SyntaxError(err("E052", stmt=stmt))
     _, _, body = brace_groups[-1]
 
     body_stmts = split_statements(body)
@@ -755,7 +1072,7 @@ def handle_decorator(stmt):
     elif len(stmt) == 3 and stmt[2] == "@":
         pa.DECORATOR_STATE["pending"] = ("@@", stmt[1])
     else:
-        raise SyntaxError(f"未知 @ 修饰: {stmt}")
+        raise SyntaxError(err("E053", stmt=stmt))
     return None
 def call_list(stmt):
     pass
