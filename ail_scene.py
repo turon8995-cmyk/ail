@@ -199,7 +199,8 @@ def _parse_amp(stmt):
         else:
             # 未识别的尾巴（比如合并有问题）：当作结束
             i += 1
-    return {"base": base, "call_args": call_args, "methods": methods, "block": block}
+    return {"base": base, "call_args": call_args, "methods": methods,
+            "block": block, "raw": toks}
 
 
 def _method_args(methods, name):
@@ -252,36 +253,97 @@ def _split_block(stmts, target, collection_name=None):
             runtime.append(st)
             pending = None
             continue
+        # 包类实例覆盖块里的无类型赋值：`screen 90x80` / `background red`
+        if (isinstance(target, (core.AilInstance, core.AilClass))
+                and _is_ident(st[0]) and len(st) >= 2
+                and st[1] not in ("=", ".", "[", "(", ":", ")")
+                and core.find_member(target, st[0]) is not None):
+            _set_member_override(target, st[0], st[1:])
+            pending = None
+            continue
         pending = None
         runtime.append(st)
     return runtime
 
 
-def _register_block_member(st, target, collection_name=None):
+def _set_member_override(target, name, value_tokens):
+    """块内无类型覆盖已有成员：先按表达式求值，失败则保留原始字符串。"""
     adv = _adv()
-    head = st[0]
-    name = st[1]
+    toks = merge_dotted(list(value_tokens))
+    pushed = False
+    core.push_context(target)
+    pushed = True
+    try:
+        try:
+            value = adv.eval_expr(toks)
+        except BaseException:
+            value = "".join(str(t) for t in toks)
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in ('"', "'"):
+                value = value[1:-1]
+    finally:
+        if pushed:
+            core.pop_context()
+    core.set_attr(target, name, value)
+
+
+def _eval_block_decl_value(head, value_tokens):
+    """块内类型声明的右值：按表达式求值（可引用之前声明的成员/参数）。"""
+    adv = _adv()
+    toks = merge_dotted(list(value_tokens))
     if head == "int":
         try:
-            value = int(float(st[2]))
-        except (TypeError, ValueError):
-            value = 0
-    elif head == "float":
-        try:
-            value = float(st[2])
-        except (TypeError, ValueError):
-            value = 0.0
-    elif head == "string":
-        value = str(st[2]).strip('"')
-    elif head == "list":
-        try:
-            value = adv.literal(st[2:])
+            return int(float(adv.eval_expr(toks)))
         except Exception:
-            value = []
-    elif head == "train":
-        value = st[2] if len(st) > 2 else "0"
-    else:
-        value = None
+            try:
+                return int(float(toks[0]))
+            except Exception:
+                return 0
+    if head == "float":
+        try:
+            return float(adv.eval_expr(toks))
+        except Exception:
+            try:
+                return float(toks[0])
+            except Exception:
+                return 0.0
+    if head == "string":
+        try:
+            return str(adv.eval_expr(toks))
+        except Exception:
+            return str(toks[0]).strip('"') if toks else ""
+    if head == "list":
+        try:
+            if toks and toks[0] == "[" and toks[-1] == "]":
+                inner = toks[1:-1]
+                items = split_args(inner) if inner else []
+                return [adv.eval_expr(it) for it in items]
+            v = adv.eval_expr(toks)
+            return list(v) if isinstance(v, list) else []
+        except Exception:
+            try:
+                return adv.literal(toks)
+            except Exception:
+                return []
+    if head == "train":
+        return toks[0] if toks else "0"
+    return None
+
+
+def _register_block_member(st, target, collection_name=None):
+    head = st[0]
+    name = st[1]
+    pushed = False
+    if isinstance(target, (core.AilInstance, core.AilClass)):
+        core.push_context(target, collection_name)
+        pushed = True
+    elif collection_name:
+        core.push_context(None, collection_name)
+        pushed = True
+    try:
+        value = _eval_block_decl_value(head, st[2:])
+    finally:
+        if pushed:
+            core.pop_context()
     if isinstance(target, (core.AilInstance, core.AilClass)):
         core.set_member(target, name, head, value)
     elif collection_name:
@@ -342,6 +404,15 @@ def _process_class_block(block, target, collection_name=None):
 
 
 def _define_class_from_chain(base, call_args, methods, block, collection_name=None):
+    import ail_package
+    pkg = core.current_package()
+    if pkg is not None:
+        if base in pkg.classes:
+            base = pkg.classes[base]
+        else:
+            internal = pkg.prefix + base
+            pkg.classes[base] = internal
+            base = internal
     new_args = _method_args(methods, "new")
     if new_args is None:
         new_args = call_args or []
@@ -355,9 +426,14 @@ def _define_class_from_chain(base, call_args, methods, block, collection_name=No
                 parent = vals[0]
         except Exception:
             parent = None
-    if isinstance(parent, str) and parent in core.CLASSES:
-        parent = core.CLASSES[parent]
+    if isinstance(parent, str):
+        if pkg is not None and parent in pkg.classes:
+            parent = core.CLASSES.get(pkg.classes[parent])
+        elif parent in core.CLASSES:
+            parent = core.CLASSES[parent]
     cls = core.define_class(base, collection_name, specs, parent, replace=True)
+    if pkg is not None:
+        cls.package = pkg
     # 注册集合里的类名（如果有集合）
     if collection_name:
         core.collection(collection_name).setdefault("classes", {})[base] = cls
@@ -406,6 +482,9 @@ def _run_instance(inst, param_args=None):
 
 
 def _run_or_define_instance(base, call_args, methods, block, collection_name=None):
+    pkg = core.current_package()
+    if pkg is not None and base in pkg.classes:
+        base = pkg.classes[base]
     cls = core.CLASSES.get(base)
     if cls is None:
         if base in pa.CLASS_dictionary:
@@ -432,7 +511,10 @@ def _run_or_define_instance(base, call_args, methods, block, collection_name=Non
     if with_args:
         vals = _eval_args(with_args)
         if vals:
-            cls.parent = vals[0]
+            p = vals[0]
+            if isinstance(p, str) and pkg is not None and p in pkg.classes:
+                p = core.CLASSES.get(pkg.classes[p]) or p
+            cls.parent = p
 
     # 决定实例 id
     inst_id = None
@@ -575,18 +657,29 @@ def handle_collection_stmt(stmt):
 
 
 def _handle_collection_typed(coll, typ, member, value_tokens):
+    toks = merge_dotted(list(value_tokens))
     if typ == "int":
         try:
-            value = int(float(value_tokens[0]))
+            adv = _adv()
+            value = int(float(adv.eval_expr(toks)))
         except Exception:
             value = 0
     elif typ == "float":
         try:
-            value = float(value_tokens[0])
+            adv = _adv()
+            value = float(adv.eval_expr(toks))
         except Exception:
             value = 0.0
     elif typ == "string":
-        value = str(value_tokens[0]).strip('"')
+        adv = _adv()
+        if len(toks) == 1 and adv.is_string_token(toks[0]):
+            value = toks[0].strip('"')
+        else:
+            try:
+                v = adv.eval_expr(toks)
+                value = v if isinstance(v, str) else str(v)
+            except Exception:
+                value = str(toks[0]).strip('"') if toks else ""
     elif typ == "train":
         value = value_tokens[0]
     else:
@@ -791,6 +884,13 @@ def handle_amp_stmt(stmt, collection_name=None):
     methods = info["methods"]
     call_args = info["call_args"]
     block = info["block"]
+    try:
+        import ail_package
+        handled, result = ail_package.try_handle_amp_stmt(info)
+        if handled:
+            return result
+    except ImportError:
+        pass
     if base == "main":
         if block is None:
             # &main 作为语句出现：可能只是引用，忽略
@@ -832,30 +932,7 @@ def _eval_bool_operand(tokens):
     toks = list(tokens)
     if not toks:
         return False
-    # 顶层 = 简写：left = a or b
-    if "=" in toks:
-        idx = toks.index("=")
-        left = toks[:idx]
-        right = toks[idx + 1:]
-        if left and right:
-            # right 里按顶层 or 拆
-            parts = _split_top_word(right, "or")
-            lv = adv._cmp_value(adv.resolve_expr(left)) if hasattr(adv, "resolve_expr") else None
-            if lv is None:
-                lv = adv._cmp_value(adv.resolve_expr(left))
-            # 上面的写法兼容性不好，直接用 _cmp_value
-            lv = adv._cmp_value(adv.resolve_expr(left))
-            for p in parts:
-                if not p:
-                    continue
-                rv = adv._cmp_value(adv.resolve_expr(p))
-                if not isinstance(lv, str) and not isinstance(rv, str):
-                    if float(lv) == float(rv):
-                        return True
-                elif lv == rv:
-                    return True
-            return False
-    return adv.eval_condition(tokens)
+    return adv.eval_condition(toks)
 
 
 def _split_top_word(tokens, word):
@@ -875,7 +952,6 @@ def _split_top_word(tokens, word):
 
 @register("bool")
 def handle_bool(stmt):
-    adv = _adv()
     if len(stmt) < 3 or not _is_ident(stmt[1]):
         raise SyntaxError(err("E008", stmt=stmt))
     name = stmt[1]
@@ -884,12 +960,13 @@ def handle_bool(stmt):
         expr = rest[1:-1]
     else:
         expr = rest
-    value = bool(_eval_bool_operand(expr))
-    old = core.BOOLS.get(name, {}).get("value", False)
     core.BOOLS.setdefault(name, {"value": False, "signals": []})
-    core.BOOLS[name]["value"] = value
-    if value and not old:
-        core.trigger_signals(name)
+    b = core.BOOLS[name]
+    expr_tokens = tuple(expr)
+    # 条件变量：每次读取时按当前变量值重新求值；-x 通过 negated 持久反转
+    b["expr"] = lambda toks=expr_tokens: bool(_eval_bool_operand(list(toks)))
+    b["negated"] = False
+    core.refresh_bool(name)
     return None
 
 

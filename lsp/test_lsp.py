@@ -176,6 +176,99 @@ def deco(a) { return a }
         assert i is not None
         labels = check(c, uri + "2", doc2, i, ch, ["a", "f"])
 
+        # tk 包补全（package/tk/tk_lsp.py 经 package.acfg 的 lsp 字段加载）
+        tkdoc = """import tk
+
+&tk(1) {
+    screen {
+        size (400x300)
+        background (white)
+    }
+    control {
+        control new label(1) {
+            name "label"
+            text "hello"
+            background (red)
+        }
+        control new button(2) {
+            bind "click"
+        }
+        control new checkboxes(3) {
+            option {
+                "A" 0
+            }
+        }
+        singal {
+            id "click" {
+                type "click"
+                print("x")
+            }
+        }
+    }
+}
+&tk(1).set.control.
+&tk(1).set.control.label(1).
+&tk(1).
+tk.
+signal &tk.
+label.text set "x"
+tk.get("c
+"""
+        tkuri = "file:///tk_doc.ail"
+        tk_lines = tkdoc.splitlines()
+
+        def tkat(needle, col_in_line):
+            for j, ln in enumerate(tk_lines):
+                if needle in ln:
+                    idx = ln.index(needle)
+                    return j, utf16_len(ln[:idx + col_in_line])
+            raise AssertionError(needle)
+
+        i, ch = tkat("&tk(1) {", 1)
+        check(c, tkuri, tkdoc, i, ch, ["tk", "main"])
+        i, ch = tkat("tk.", len("tk."))
+        check(c, tkuri, tkdoc, i, ch, ["run", "get", "set"])
+        i, ch = tkat("&tk(1).", len("&tk(1)."))
+        check(c, tkuri, tkdoc, i, ch, ["set"])
+        i, ch = tkat("&tk(1).set.control.", len("&tk(1).set.control."))
+        check(c, tkuri, tkdoc, i, ch, ["label", "button"])
+        i, ch = tkat("&tk(1).set.control.label(1).", len("&tk(1).set.control.label(1)."))
+        check(c, tkuri, tkdoc, i, ch, ["text", "background"])
+        i, ch = tkat("control new label(1) {", len("control new "))
+        check(c, tkuri, tkdoc, i, ch, ["label", "button", "input", "checkboxes"])
+        i, ch = tkat("background (red)", len("background ("))
+        check(c, tkuri, tkdoc, i, ch, ["red", "blue"])
+        i, ch = tkat('type "click"', len("type "))
+        check(c, tkuri, tkdoc, i, ch, ["click", "options"])
+        i, ch = tkat('bind "click"', len("bind "))
+        check(c, tkuri, tkdoc, i, ch, ["click"])
+        i, ch = tkat("signal &tk.", len("signal &tk."))
+        check(c, tkuri, tkdoc, i, ch, ["click"])
+        i, ch = tkat('label.text set "x"', len("label."))
+        check(c, tkuri, tkdoc, i, ch, ["text", "background"])
+        i, ch = tkat('tk.get("c', len('tk.get("'))
+        check(c, tkuri, tkdoc, i, ch, ["label"])
+
+        # 组管理 group 补全
+        guri = "file:///tk_group_doc.ail"
+        gdoc1 = 'import tk\n&tk(1) {\n    group.id(1) '
+        check(c, guri, gdoc1, 2, len(gdoc1.split("\n")[2]), ["{"])
+        gdoc2 = 'import tk\n&tk(1) {\n    group.id(1) {\n        \n    }\n}\n'
+        check(c, guri, gdoc2, 3, 8, ["control", "graphics", "new", "button", "rect"])
+        gdoc3 = 'import tk\n&tk(1){}\ngroup(1).'
+        check(c, guri, gdoc3, 2, len(gdoc3.split("\n")[2]),
+              ["text", "position", "background", "bind"])
+        gdoc4 = 'import tk\n&tk(1){}\ngroup(1).text '
+        check(c, guri, gdoc4, 2, len(gdoc4.split("\n")[2]), ["set"])
+        gdoc5 = 'import tk\n&tk(1){\n    contorl {\n        new button { name "gb" }\n    }\n    group.id(1) {\n        '
+        check(c, guri, gdoc5, 6, 8, ["gb", "control", "new", "button"])
+        gdoc6 = 'import tk\n&tk(1){\n    group.id(1) {\n        button {\n            '
+        check(c, guri, gdoc6, 4, 12, ["name", "text", "position", "group"])
+        gdoc7 = 'import tk\n&tk(1){}\ngroup(1) '
+        check(c, guri, gdoc7, 2, len(gdoc7.split("\n")[2]), ["{"])
+        gdoc8 = 'import tk\n&tk(1){}\ngroup.id('
+        check(c, guri, gdoc8, 2, len(gdoc8.split("\n")[2]), [])
+
         print("OK: all completion checks passed")
     finally:
         c.close()

@@ -127,6 +127,17 @@ def parse_import(stmt):
 
 @register("import")
 def handle_import(stmt):
+    if len(stmt) >= 2 and not (stmt[1].startswith('"') and stmt[1].endswith('"')):
+        # 新包语法：import game / import game as g
+        if len(stmt) == 2:
+            name, alias = stmt[1], stmt[1]
+        elif len(stmt) == 4 and stmt[2] == "as":
+            name, alias = stmt[1], stmt[3]
+        else:
+            raise SyntaxError(err("E059", stmt=stmt))
+        import ail_package
+        ail_package.import_package(name, alias)
+        return None
     rel, namespace, attribute = parse_import(stmt)
     apply_import(rel, namespace, attribute)
     return None

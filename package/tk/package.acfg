@@ -1,0 +1,9 @@
+type:"package"
+name:"tk"
+bridge:"tk_bridge.py"
+lsp:"tk_lsp.py"
+need_default:
+title:"AIL tk"
+background:"white"
+size:"400x300"
+position:"100,100"

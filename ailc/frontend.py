@@ -41,11 +41,12 @@ class CompileError(Exception):
             self.args = (f"{self.args[0]}{location_suffix(self.line, self.col)}",)
 
 
-def _parse_stmt_merged(st, raw):
+def _parse_stmt_merged(st, raw, allow_package_set=False, allow_block_assign=False):
     line = getattr(raw, "line", None) or getattr(st, "line", None)
     col = getattr(raw, "col", None) or getattr(st, "col", None)
     try:
-        node = parse_stmt(st)
+        node = parse_stmt(st, allow_package_set=allow_package_set,
+                          allow_block_assign=allow_block_assign)
     except CompileError as exc:
         exc.set_loc(line, col)
         raise
@@ -55,15 +56,40 @@ def _parse_stmt_merged(st, raw):
     return node
 
 
+def _extract_package_header(text):
+    """提取包文件头部的 `#package name` 与 `need a,b` 行，其余行保留（行号不变）。"""
+    package = None
+    needs = []
+    lines = text.splitlines(keepends=True)
+    out = []
+    for line in lines:
+        stripped = line.strip()
+        body = stripped[:-1] if stripped.endswith("\r") else stripped
+        if body.startswith("#package") and (len(body) == 8 or body[8].isspace()):
+            package = body[8:].strip().split()[0] if body[8:].strip() else None
+            out.append("\n" if line.endswith("\n") else "")
+            continue
+        if body == "need" or body.startswith("need ") or body.startswith("need\t"):
+            rest = body[4:]
+            for part in re.split(r"[,\s]+", rest.strip()):
+                if part and part not in needs:
+                    needs.append(part)
+            out.append("\n" if line.endswith("\n") else "")
+            continue
+        out.append(line)
+    return package, needs, "".join(out)
+
+
 def compile_source(text):
     set_location(None, None)
-    stmts = split_statements(tokenize(text))
+    package, needs, clean = _extract_package_header(text)
+    stmts = split_statements(tokenize(clean))
     out = []
     for raw in stmts:
         if not raw:
             continue
-        out.append(_parse_stmt_merged(merge_dotted(raw), raw))
-    prog = A.Program(out)
+        out.append(_parse_stmt_merged(merge_dotted(raw), raw, allow_package_set=True))
+    prog = A.Program(out, package=package, package_needs=needs)
     _attach_decorators(prog.stmts, {"pending": None, "tokens": None})
     return prog
 
@@ -175,7 +201,7 @@ def parse_condition(tokens):
 
 
 # ---------------- 语句 ----------------
-def parse_stmt(st):
+def parse_stmt(st, allow_package_set=False, allow_block_assign=False):
     if not st:
         raise CompileError(err("E107", stmt=st), st)
     head = st[0]
@@ -274,6 +300,27 @@ def parse_stmt(st):
             raise CompileError(err("E106"), st)
         return A.Save(parse_expr(st[2:-1]))
 
+    # 包参数设置：`game screen 90x10` / `g color red`（值是原始字符串）
+    if (allow_package_set and len(st) >= 3 and IDENT.fullmatch(head)
+            and IDENT.fullmatch(st[1]) and head not in CALL_EXCLUDE):
+        value = "".join(str(t) for t in st[2:])
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in ('"', "'"):
+            value = value[1:-1]
+        return A.PackageSet(head, st[1], value)
+
+    # 类/实例块内无类型成员覆写：`screen 90x80` / `background red`
+    if (allow_block_assign and len(st) >= 2 and IDENT.fullmatch(head)
+            and head not in CALL_EXCLUDE):
+        value = "".join(str(t) for t in st[1:])
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in ('"', "'"):
+            value = value[1:-1]
+        expr = None
+        try:
+            expr = parse_expr(list(st[1:]))
+        except CompileError:
+            expr = None
+        return A.BlockAssign(head, value, expr)
+
     raise CompileError(err("E107", stmt=st))
 
 
@@ -294,26 +341,11 @@ def _expr_or_value(tokens):
 def parse_decl(kind, st):
     if len(st) < 3:
         raise CompileError(err("E108", kind=kind), st)
-    name, raw = st[1], st[2]
+    name = st[1]
     if not IDENT.fullmatch(name):
         raise CompileError(err("E109", name=name), st)
-    if kind == "string":
-        if not STRING.fullmatch(raw):
-            raise CompileError(err("E110"), st)
-        return A.Decl(kind, name, A.Str(raw[1:-1]))
-    if kind == "list":
-        return A.Decl(kind, name, parse_expr(st[2:]))
-    if kind == "int":
-        try:
-            value = int(float(raw))
-        except ValueError:
-            raise CompileError(err("E111"), st)
-        return A.Decl(kind, name, A.Num(raw, float(value)))
-    try:
-        value = float(raw)
-    except ValueError:
-        raise CompileError(err("E112"), st)
-    return A.Decl(kind, name, A.Num(raw, value))
+    # 所有类型的声明右侧都允许任意表达式，由代码生成按类型转换。
+    return A.Decl(kind, name, parse_expr(st[2:]))
 
 
 # ---------------- 集合 ----------------
@@ -344,24 +376,10 @@ def parse_collection_stmt(st):
         typ, member = rest[0], rest[1]
         if not IDENT.fullmatch(member):
             raise CompileError(err("E113"), st)
-        raw = rest[2]
         if typ == "train":
-            return A.CollectionMember(coll, "train", member, A.Str(raw))
-        if typ == "int":
-            try:
-                val = int(float(raw))
-            except ValueError:
-                raise CompileError(err("E114"), st)
-            return A.CollectionMember(coll, "int", member, A.Num(raw, float(val)))
-        if typ == "float":
-            try:
-                val = float(raw)
-            except ValueError:
-                raise CompileError(err("E115"), st)
-            return A.CollectionMember(coll, "float", member, A.Num(raw, val))
-        if not STRING.fullmatch(raw):
-            raise CompileError(err("E116"), st)
-        return A.CollectionMember(coll, "string", member, A.Str(raw[1:-1]))
+            return A.CollectionMember(coll, "train", member, A.Str(rest[2]))
+        # 集合成员的类型声明右侧同样允许表达式。
+        return A.CollectionMember(coll, typ, member, parse_expr(rest[2:]))
     # X:name(...){...} 集合函数 / X:name() 调用简写
     if len(rest) >= 2 and IDENT.fullmatch(rest[0]) and rest[1] == "(":
         try:
@@ -517,7 +535,7 @@ def parse_amp_stmt(st, collection=None):
     head_toks = body
     if brace_at is not None:
         close = find_matching(body, brace_at, "{", "}")
-        block = parse_block(body[brace_at + 1:close])
+        block = parse_block(body[brace_at + 1:close], block_assign=True)
         head_toks = body[:brace_at]
     base, call_args_raw, methods_raw = _parse_method_chain(["&"] + head_toks, 1)
 
@@ -749,7 +767,14 @@ def parse_import_stmt(st):
         raise CompileError(err("E135"), st)
     raw = st[1]
     if not STRING.fullmatch(raw):
-        raise CompileError(err("E136"), st)
+        # 新包语法：import game / import game as g
+        if not IDENT.fullmatch(raw):
+            raise CompileError(err("E136"), st)
+        if len(st) == 2:
+            return A.Import(None, namespace=raw, package=raw)
+        if len(st) == 4 and st[2] == "as" and IDENT.fullmatch(st[3]):
+            return A.Import(None, namespace=st[3], package=raw)
+        raise CompileError(err("E138"), st)
     rel = raw[1:-1]
     namespace = None
     attribute = False
@@ -768,12 +793,13 @@ def parse_import_stmt(st):
     return A.Import(rel, namespace, attribute)
 
 
-def parse_block(tokens):
+def parse_block(tokens, block_assign=False):
     out = []
     for raw in split_statements(tokens):
         if not raw:
             continue
-        out.append(_parse_stmt_merged(merge_dotted(raw), raw))
+        out.append(_parse_stmt_merged(merge_dotted(raw), raw,
+                                      allow_block_assign=block_assign))
     _attach_decorators(out, {"pending": None, "tokens": None})
     return out
 

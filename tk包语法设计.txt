@@ -1,0 +1,291 @@
+tk 窗口包语法设计（草案，2026-12-27，等你改）
+
+目标：做一个和 tk 类似、用来生成窗口和控件的包，底层用 C 实现。
+AIL 侧只使用现有包语法（import 包名 + 包函数），不新增语言关键字；控件用整数句柄引用。
+下面所有函数名、参数顺序、事件名都可以改。
+
+================================
+一、AIL 脚本调用方语法（草案）
+================================
+
+import tk as gui
+
+// 窗口：gui.window(标题, 宽, 高)
+// 返回窗口句柄（int）
+int win gui.window("AIL 计算器", 400, 300)
+
+// 控件：gui.控件(父容器, ...) -> 返回控件句柄
+// 位置 x、y 目前按窗口左上角起算
+int out gui.label(win, "结果: 0", 20, 20)
+int ent gui.input(win, "", 20, 60)
+int add gui.button(win, "+", 20, 110, "on_add")
+
+// 事件也可以单独绑定：gui.bind(句柄, 事件名, 回调函数名)
+gui.bind(ent, "change", "on_input")
+gui.bind(win, "close", "on_close")
+
+// 给控件/窗口改文字：label/button/input 改文字，window 改标题
+gui.set(out, "结果: 1")
+
+// 取文字：input 取内容，其他控件取当前文字，window 取标题
+string text gui.get(ent)
+
+// 隐藏/显示/移动/关闭
+gui.hide(out)
+gui.show(out)
+gui.move(out, 20, 30)
+gui.close(add)
+
+def on_add() {
+    string a gui.get(ent)
+    gui.set(out, "你输入了: " + a)
+    print("clicked")
+}
+
+def on_input() {
+    print("输入框内容变了")
+}
+
+def on_close() {
+    print("窗口关闭")
+    gui.quit()
+}
+
+// 进入事件循环；窗口关闭或 gui.quit() 后返回
+gui.run()
+
+================================
+二、控件和函数清单（可改）
+================================
+
+窗口/控件创建：
+gui.window(title, width, height)           -> 窗口句柄（可选再传 x, y）
+gui.label(parent, text, x, y)              -> 标签句柄
+gui.button(parent, text, x, y, callback)   -> 按钮句柄；callback 是函数名字符串，可省略
+gui.input(parent, text, x, y)              -> 输入框句柄
+（后续可扩展：gui.checkbox / gui.list / gui.canvas / gui.menu）
+
+通用操作：
+gui.get(handle)                  -> string
+gui.set(handle, text)
+gui.bind(handle, event, callback)
+gui.show(handle) / gui.hide(handle)
+gui.move(handle, x, y)
+gui.close(handle)
+gui.run()                         -> 进入事件循环，阻塞到退出
+gui.quit()                        -> 退出事件循环
+gui.focus(handle)                 -> 可选：焦点移到输入框
+
+事件名草案：
+"click"     单击（按钮、标签等）
+"change"    输入框文字变化
+"close"     窗口关闭
+"key"       键盘按下（回调可能带按键名参数）
+"submit"    输入框按回车
+
+回调参数约定草案：
+- click / close / change：回调用 def 名字()，不传参数
+- 如果希望带参数，比如 def on_key(key)，需要包在调用时判断并传入；
+  这一点等你定：1) 统一无参，用时 gui.get 取；2) change 传文本、key 传按键名。
+
+================================
+三、包文件与配置（草案）
+================================
+
+config/packages.acfg：
+
+type : "package"
+
+name:
+package/tk/tk.ail : "tk"
+
+path:
+package/
+
+package/tk/package.acfg：
+
+type:"package"
+name:"tk"
+need_default:
+backend:"win32"
+
+package/tk/tk.ail：
+
+#package tk
+need backend
+
+// 说明：下面这些函数是 AIL 语法外壳；
+// 真正的窗口创建/事件循环由 C 动态库完成。
+// 外壳怎么调到 C，需要在运行时补一个桥（见第四节）。
+
+def window(title, width, height) {
+    return tk_call("window", title, width, height)
+}
+
+def label(parent, text, x, y) {
+    return tk_call("label", parent, text, x, y)
+}
+
+def button(parent, text, x, y, callback) {
+    return tk_call("button", parent, text, x, y, callback)
+}
+
+def input(parent, text, x, y) {
+    return tk_call("input", parent, text, x, y)
+}
+
+def get(handle) {
+    return tk_call("get", handle)
+}
+
+def set(handle, text) {
+    tk_call("set", handle, text)
+}
+
+def bind(handle, event, callback) {
+    tk_call("bind", handle, event, callback)
+}
+
+def run() {
+    tk_call("run")
+}
+
+def quit() {
+    tk_call("quit")
+}
+
+上面的 tk_call 是草案里的桥函数名，也可以改成比如：
+- gui_call(...)
+- ccall("tk.dll", "tk_window", ...)
+- 或者不在 AIL 里写外壳，直接由运行时的 C 扩展/ctypes 模块提供这些函数。
+这个要先定：C 代码编译成 DLL 后，AIL 运行时怎么加载它、怎么把回调转成 AIL 函数调用。
+
+================================
+四、C 侧需要提供的接口（草案）
+================================
+
+如果按当前实现路线（AIL 运行在 Python 上），建议：
+package/tk/
+  tk.ail          // 对 AIL 暴露的包函数（语法外壳）
+  tk_bridge.py    // ctypes 加载 C 动态库，注册事件回调，转调 AIL 函数
+  tk_win.dll（或 .so） // 你用 C 写的窗口/控件实现
+
+C 侧导出的函数大致需要：
+
+typedef void (*ail_tk_cb)(const char *event, int handle, const char *data);
+
+void tk_set_callback(ail_tk_cb cb);
+
+int  tk_window(const char *title, int w, int h, int x, int y);
+int  tk_label(int parent, const char *text, int x, int y);
+int  tk_button(int parent, const char *text, int x, int y, const char *callback);
+int  tk_input(int parent, const char *text, int x, int y);
+const char *tk_get(int handle);
+void tk_set(int handle, const char *text);
+void tk_bind(int handle, const char *event, const char *callback);
+void tk_show(int handle);
+void tk_hide(int handle);
+void tk_move(int handle, int x, int y);
+void tk_close(int handle);
+void tk_run(void);
+void tk_quit(void);
+
+回调流程草案：
+1. AIL 里 gui.button(..., "on_add") 绑定时，把回调名 "on_add" 记到 C 的按钮上；
+2. C 收到点击后调用 tk_set_callback 注册的 Python 回调（event="click", handle=按钮句柄, data=""）；
+3. Python 回调把事件转给 AIL 的全局函数 on_add()；
+4. 编译版和解释器版都要能找到 AIL 函数并执行（这是运行时需要补的桥）。
+
+================================
+五、待你改/确认的点
+================================
+
+1. 调用风格：用上面的“函数 + 整数句柄”，还是想要更像 tkinter 的对象式（如 &tk.window.new()）？
+2. 回调名用字符串 "on_add"，还是想直接写函数名/&on_add？
+3. 回调参数：统一无参，还是按事件传参（change 传文本、key 传按键名）？
+4. 坐标：窗口左上角起算、绝对坐标，可以吗？还是需要布局函数 gui.place/gui.grid？
+5. C 实现方式：你准备写的是 Win32 窗口、还是跨平台库（SDL/GTK/其他）？
+   当前 AIL 编译产物是 Python/Cython，C DLL 需要 tk_bridge.py 或 C 扩展桥接；
+   如果你希望 ailc 直接生成 C 调用语法，也请说明。
+6. 除了 window/label/button/input，还需要哪些控件？
+
+================================
+六、用户第二版草案（2026-12-27，原样保存，待确认问题）
+================================
+
+import tk
+tk title ""
+tk background black 或 (256,256,256)
+&tk.id(1)
+{
+    screen
+    {
+        size 900x900
+        position Center 或xy轴
+        background red 
+    }
+    graphics
+    {
+        new rect
+        {
+            name "test"
+            position 90,8
+            background red
+            in_control
+            {
+                new rect    
+                {
+                    position 等价写法 control new rect in_control new rect position (80,90)
+                }
+            }
+        }
+        new rect
+        {
+            in "test"
+        }
+    }
+    control
+    {
+        new button
+        {
+            name "test"
+            shape 
+            position 
+            color
+            bind "button"
+            bind "bu"
+        }
+        new checkbox   加s就是多选
+        {
+
+            option
+            {
+                "xx" , "2" 
+            }
+        }
+        new input
+        {
+            name "12"
+        }
+    }
+    singal
+    {
+        id "button_singal"
+        {
+            valve get(name)  给valve赋值
+        }
+        id "bu"
+        {
+            print(1)
+        }
+    }
+    
+}
+&tk_quit
+{
+    
+}
+tk.show()
+tk.move()
+tk.run(1)
+

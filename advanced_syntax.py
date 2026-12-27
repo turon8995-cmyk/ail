@@ -9,6 +9,7 @@ from nn.nn_state import *
 from ail_errors import err
 import ail_core as core
 import attributes as pa
+import ail_package
 
 _STRING_FULL = re.compile(r'"[^"]*"')
 _NUMBER_FULL = re.compile(r'\d+\.?\d*')
@@ -96,18 +97,24 @@ def _eval_index(tokens):
     while i < len(tokens):
         if tokens[i] == "[":
             if i == 0 or _DOTTED_FULL.fullmatch(tokens[i-1]) is None:
-                raise SyntaxError(err("E025", tokens=tokens))
+                if i > 0 and tokens[i-1].startswith("@inst"):
+                    i += 1
+                    continue
+                raise TypeError(err("E026", name=tokens[i-1] if i else "[", tokens=tokens))
             end = find_matching(tokens, i, "[", "]")
             name = tokens[i-1]
             index = eval_expr(tokens[i+1:end])
             value = get_value(TYPE_dictionary, name)
             if isinstance(value, str) and value.startswith("@inst") and value[5:].isdigit():
                 value = pa.INSTANCE_STORE.get(int(value[5:]))
-            if not isinstance(value, (list, str)):
+            if not isinstance(value, (list, str, dict)):
                 raise TypeError(err("E026", name=name, tokens=tokens))
             try:
-                item = value[int(float(index))]
-            except IndexError:
+                if isinstance(value, dict):
+                    item = value[index] if index in value else value[str(index)]
+                else:
+                    item = value[int(float(index))]
+            except (IndexError, KeyError):
                 raise IndexError(err("E027", name=name, index=index))
             tokens = tokens[:i-1] + _value_token(item) + tokens[end+1:]
             i = 0
@@ -133,8 +140,93 @@ def _list_tokens(items):
     return out
 
 
+def _result_tokens(result):
+    if isinstance(result, str):
+        return ['"' + result + '"']
+    if isinstance(result, list) and all(
+            isinstance(x, (int, float, str)) for x in result):
+        return _list_tokens(result)
+    if isinstance(result, (int, float, bool, type(None))):
+        return [str(result)]
+    pa.INSTANCE_STORE[id(result)] = result
+    return [f"@inst{id(result)}"]
+
+
+def _py_member(obj, member):
+    if isinstance(obj, (core.AilInstance, core.AilClass)):
+        return core.get_attr(obj, member)
+    if isinstance(obj, dict) and member in obj:
+        entry = obj[member]
+        if isinstance(entry, dict) and "value" in entry:
+            return entry["value"]
+        return entry
+    try:
+        return getattr(obj, member)
+    except AttributeError:
+        raise NameError(err("E045", value=member))
+
+
+def _call_py_member(obj, member, args):
+    if isinstance(obj, (core.AilInstance, core.AilClass)):
+        fn = core.find_func(obj, member)
+        if fn is None:
+            raise NameError(err("E048", name=member))
+        return _call_entry(fn, args, member, instance_ctx=obj)
+    if isinstance(obj, dict) and member in obj and callable(obj[member]):
+        return obj[member](*args)
+    try:
+        attr = getattr(obj, member)
+    except AttributeError:
+        raise NameError(err("E048", name=member))
+    if not callable(attr):
+        return attr
+    return attr(*args)
+
+
+def _eval_postfix(tokens):
+    from tools import find_matching
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if (isinstance(tok, str) and tok.startswith("@inst")
+                and tok[5:].isdigit()):
+            obj = pa.INSTANCE_STORE.get(int(tok[5:]))
+            if (i + 3 < len(tokens) and tokens[i+1] == "."
+                    and _IDENT_FULL.fullmatch(tokens[i+2] or "")
+                    and tokens[i+3] == "("):
+                end = find_matching(tokens, i+3, "(", ")")
+                args = [_call_arg(a) for a in split_args(list(tokens[i+4:end]))]
+                result = _call_py_member(obj, tokens[i+2], args)
+                tokens = tokens[:i] + _result_tokens(result) + tokens[end+1:]
+                i = 0
+                continue
+            if (i + 2 < len(tokens) and tokens[i+1] == "."
+                    and _IDENT_FULL.fullmatch(tokens[i+2] or "")):
+                result = _py_member(obj, tokens[i+2])
+                tokens = tokens[:i] + _result_tokens(result) + tokens[i+3:]
+                i = 0
+                continue
+            if i + 1 < len(tokens) and tokens[i+1] == "[":
+                end = find_matching(tokens, i+1, "[", "]")
+                index = eval_expr(list(tokens[i+2:end]))
+                try:
+                    if isinstance(obj, dict):
+                        item = obj[index] if index in obj else obj[str(index)]
+                    else:
+                        item = obj[int(float(index))]
+                except (IndexError, KeyError):
+                    raise IndexError(err("E027", name=tok, index=index))
+                tokens = tokens[:i] + _result_tokens(item) + tokens[end+1:]
+                i = 0
+                continue
+        i += 1
+    return tokens
+
+
 def _is_callable_name(name):
     if name in FUNCTION_dictionary or name in BUILTIN_FUNCTIONS:
+        return True
+    if ail_package.bridge_claims_name(name):
         return True
     if name == "callback":
         return True
@@ -157,6 +249,20 @@ def _is_callable_name(name):
     cur = core.current_instance()
     if cur is not None and core.find_func(cur, name) is not None:
         return True
+    pkg = core.current_package()
+    if pkg is not None and name in pkg.funcs:
+        return True
+    if "." in name:
+        head, _method = name.rsplit(".", 1)
+        if head in core.PACKAGES:
+            return True
+        if pkg is not None and head in pkg.funcs and _method in pkg.funcs:
+            return True
+        if cur is not None and core.find_func(cur, head) is not None:
+            return True
+        coll = core.current_collection()
+        if coll and core.collection_func(coll, head) is not None:
+            return True
     return False
 
 
@@ -283,7 +389,8 @@ def eval_expr(tokens):
                 arg_tokens = tokens[i+2:j]
                 args = split_args(arg_tokens)
                 arg_values = [_call_arg(a) for a in args]
-                if tokens[i] in BUILTIN_FUNCTIONS and tokens[i] not in FUNCTION_dictionary:
+                if (tokens[i] in BUILTIN_FUNCTIONS and tokens[i] not in FUNCTION_dictionary
+                        and not ail_package.bridge_claims_name(tokens[i])):
                     result = BUILTIN_FUNCTIONS[tokens[i]](*arg_values)
                 else:
                     result = call_function(tokens[i], arg_values)
@@ -309,6 +416,7 @@ def eval_expr(tokens):
         if not found:
             break
 
+    tokens = _eval_postfix(tokens)
     tokens = resolve_expr(tokens)
 
     if len(tokens) == 1 and tokens[0].startswith("@inst"):
@@ -341,11 +449,7 @@ def _cmp_value(tokens):
     tokens = [t for t in tokens if t]
     if not tokens:
         raise SyntaxError(err("E031"))
-    if any(is_string_token(t) for t in tokens):
-        return eval_string(tokens)
-    if tokens[0] in ("[", "{"):
-        return literal(tokens)
-    return float(num(tokens)[0])
+    return eval_expr(tokens)
 
 
 def _split_condition_word(tokens, word):
@@ -367,6 +471,10 @@ def _split_condition_word(tokens, word):
 def _cmp_equal(left, right):
     if isinstance(left, str) or isinstance(right, str):
         return left == right
+    if isinstance(left, (list, tuple, dict)) or isinstance(right, (list, tuple, dict)):
+        return left == right
+    if left is None or right is None:
+        return left is right
     return float(left) == float(right)
 
 
@@ -379,12 +487,12 @@ def eval_condition(tokens):
         i = tokens.index("=")
         left = tokens[:i]
         right = tokens[i + 1:]
-        lv = _cmp_value(resolve_expr(left))
+        lv = _cmp_value(left)
         opts = _split_condition_word(right, "or")
         for opt in opts:
             if not opt:
                 continue
-            rv = _cmp_value(resolve_expr(opt))
+            rv = _cmp_value(opt)
             if _cmp_equal(lv, rv):
                 return True
         return False
@@ -401,24 +509,27 @@ def eval_condition(tokens):
     for op in ("==", "!=", ">=", "<=", ">", "<"):
         if op in tokens:
             i = tokens.index(op)
-            left = _cmp_value(resolve_expr(tokens[:i]))
-            right = _cmp_value(resolve_expr(tokens[i+1:]))
+            left = _cmp_value(tokens[:i])
+            right = _cmp_value(tokens[i+1:])
             if op in (">", "<", ">=", "<="):
                 if isinstance(left, str) or isinstance(right, str):
                     if not (isinstance(left, str) and isinstance(right, str)):
                         raise SyntaxError(err("E032", tokens=tokens))
                 else:
                     left, right = float(left), float(right)
-            return {
-                ">":  left >  right,
-                "<":  left <  right,
-                ">=": left >= right,
-                "<=": left <= right,
-                "==": left == right,
-                "!=": left != right,
-            }[op]
+            if op == ">":
+                return left > right
+            if op == "<":
+                return left < right
+            if op == ">=":
+                return left >= right
+            if op == "<=":
+                return left <= right
+            if op == "==":
+                return left == right
+            return left != right
 
-    value = _cmp_value(resolve_expr(tokens))
+    value = _cmp_value(tokens)
     if isinstance(value, str):
         return bool(value)
     return bool(value)
@@ -451,15 +562,32 @@ def _handle_decl(stmt):
     if len(stmt) < 3:
         raise SyntaxError(err("E033", stmt=stmt))
     head = stmt[0]
-    name, raw = stmt[1], stmt[2]
+    name = stmt[1]
+    rhs = merge_dotted(stmt[2:])
     if head == "int":
-        TYPE_dictionary['int'][name] = int(float(raw))
+        TYPE_dictionary['int'][name] = int(float(eval_expr(rhs)))
     elif head == "float":
-        TYPE_dictionary['float'][name] = float(raw)
+        TYPE_dictionary['float'][name] = float(eval_expr(rhs))
     elif head == "string":
-        TYPE_dictionary['string'][name] = raw.strip('"')
+        if len(rhs) == 1 and is_string_token(rhs[0]):
+            value = rhs[0].strip('"')
+        else:
+            v = eval_expr(rhs)
+            value = v if isinstance(v, str) else str(v)
+        TYPE_dictionary['string'][name] = value
     elif head == "list":
-        value = literal(stmt[2:])
+        if rhs and rhs[0] in ("[", "{"):
+            value = literal(rhs)
+        else:
+            value = eval_expr(rhs)
+        _bind_name(name, value)
+    elif head == "dict":
+        rhs = ail_package.bridge_decl_rhs(head, rhs)
+        value = eval_expr(rhs)
+        if isinstance(value, str) and value.startswith("@inst") and value[5:].isdigit():
+            value = pa.INSTANCE_STORE.get(int(value[5:]))
+        if not isinstance(value, dict) and hasattr(value, "value"):
+            value = value.value
         _bind_name(name, value)
     return None
 
@@ -469,8 +597,8 @@ def _bind_name(name, value):
         if name in table:
             table[name] = value
             return
-    TYPE_dictionary['list'][name] = value
-for _t in ("int", "float", "string","list"):
+    TYPE_dictionary['dict'][name] = value
+for _t in ("int", "float", "string","list", "dict"):
     register(_t)(_handle_decl)
 @register("else")
 def handle_else(stmt):
@@ -681,7 +809,11 @@ def handle_assign(stmt):
         pa.INSTANCE_STORE[id(value)] = value
         value = f"@inst{id(value)}"
     if name in core.BOOLS:
-        core.BOOLS[name]["value"] = bool(value)
+        core.set_bool(name, bool(value))
+        return None
+    pkg = core.current_package()
+    if pkg is not None and name in pkg.values:
+        pkg.values[name] = value
         return None
     for typ, table in TYPE_dictionary.items():
         if name in table:
@@ -765,6 +897,9 @@ def _call_arg(tokens):
     return eval_expr(tokens)
 
 
+_LIST_METHODS = {"forward", "append", "pop", "remove", "insert", "clear", "extend", "copy"}
+
+
 def callable_method(name):
     if "." not in name:
         return False
@@ -772,7 +907,62 @@ def callable_method(name):
     target = get_value(TYPE_dictionary, head)
     if isinstance(target, str) and target.startswith("@inst") and target[5:].isdigit():
         target = pa.INSTANCE_STORE.get(int(target[5:]))
-    return isinstance(target, list) and method == "forward"
+    return isinstance(target, list) and method in _LIST_METHODS
+
+
+def _call_list_method(target, method, args, name, head):
+    """列表方法：append/pop/remove（remove 按索引删，AIL 约定）/insert/clear/extend/copy/forward。"""
+    global last_value
+    try:
+        if method == "forward":
+            result = forward_network(target, args[0] if args else None)
+        elif method == "append":
+            if len(args) != 1:
+                raise TypeError(err("E050", name=name, count=1, given=len(args)))
+            target.append(args[0])
+            result = None
+        elif method == "extend":
+            if len(args) != 1:
+                raise TypeError(err("E050", name=name, count=1, given=len(args)))
+            target.extend(args[0])
+            result = None
+        elif method == "insert":
+            if len(args) != 2:
+                raise TypeError(err("E050", name=name, count=2, given=len(args)))
+            target.insert(int(float(args[0])), args[1])
+            result = None
+        elif method == "clear":
+            target.clear()
+            result = None
+        elif method == "copy":
+            result = list(target)
+        elif method == "pop":
+            if not args:
+                result = target.pop()
+            else:
+                idx = int(float(args[0]))
+                try:
+                    result = target.pop(idx)
+                except IndexError:
+                    raise IndexError(err("E027", name=head, index=idx))
+        elif method == "remove":
+            if len(args) != 1:
+                raise TypeError(err("E050", name=name, count=1, given=len(args)))
+            idx = int(float(args[0]))
+            try:
+                del target[idx]
+            except IndexError:
+                raise IndexError(err("E027", name=head, index=idx))
+            result = None
+        else:
+            raise AttributeError(method)
+    except TypeError as exc:
+        if str(exc).startswith("[E0"):
+            raise
+        raise TypeError(err("E046", name=name))
+    pa.last_value = result
+    pa.last_return[name] = result
+    return result
 
 
 def forward_network(net, x=None):
@@ -924,8 +1114,15 @@ def call_function(name, args):
     if local_fn is not None:
         return _call_entry(local_fn, args, name)
 
+    if name not in FUNCTION_dictionary:
+        handled, result = ail_package.bridge_call_name(name, args)
+        if handled:
+            return result
+
     if "." in name:
         head, method = name.rsplit(".", 1)
+        if head in core.PACKAGES:
+            return ail_package.call_package_func(core.PACKAGES[head], method, args, name)
         target = get_value(TYPE_dictionary, head)
         if isinstance(target, str) and target.startswith("@inst") and target[5:].isdigit():
             target = pa.INSTANCE_STORE.get(int(target[5:]))
@@ -934,11 +1131,30 @@ def call_function(name, args):
             target = cls.instances.get(cls.latest_id) if cls.latest_id is not None else cls
         if target is None and head in core.COLLECTIONS:
             target = core.COLLECTIONS[head]
-        if isinstance(target, list) and method == "forward":
-            result = forward_network(target, args[0] if args else None)
-            pa.last_value = result
-            pa.last_return[name] = result
-            return result
+        if isinstance(target, list) and method in _LIST_METHODS:
+            return _call_list_method(target, method, args, name, head)
+        if (target is not None
+                and not isinstance(target, (core.AilInstance, core.AilClass, dict))):
+            attr = _py_member(target, method)
+            if callable(attr):
+                return attr(*args)
+            return attr
+
+        # 包/实例块里的 `create.square()`：两个名字都是当前实例的方法时
+        #（head 是方法而不是成员变量），在同一个实例上下文里调用 method。
+        if target is None:
+            cur = core.current_instance()
+            if cur is not None:
+                hf = core.find_func(cur, head)
+                mf = core.find_func(cur, method)
+                if hf is not None and mf is not None:
+                    return _call_entry(mf, args, name, cur)
+            cur_cls = core.current_class() if hasattr(core, "current_class") else None
+            if cur_cls is not None:
+                hf = core.find_func(cur_cls, head)
+                mf = core.find_func(cur_cls, method)
+                if hf is not None and mf is not None:
+                    return _call_entry(mf, args, name, cur_cls)
 
         import ail_scene
         # l.get(&x)：l 还没定义时也能赋值，把它变成目标实例
@@ -1002,6 +1218,13 @@ def call_function(name, args):
         if head in core.CLASSES:
             pass
 
+    pkg = core.current_package()
+    if pkg is not None and name in pkg.funcs:
+        return ail_package.call_package_func(pkg, name, args, name)
+    if pkg is not None and "." in name:
+        head, method = name.rsplit(".", 1)
+        if head in pkg.funcs and method in pkg.funcs:
+            return ail_package.call_package_func(pkg, method, args, name)
     fn = pa.FUNCTION_dictionary.get(name)
     instance_ctx = None
     if fn is None:
@@ -1044,12 +1267,17 @@ def handle_def(stmt):
 
     body_stmts = split_statements(body)
 
-    FUNCTION_dictionary[name] = {
+    entry = {
         "params": params,
         "body": body,
-        "stmts": body_stmts,    
+        "stmts": body_stmts,
         "decorator": pa.DECORATOR_STATE["pending"],
     }
+    pkg = core.current_package()
+    if pkg is not None:
+        pkg.funcs[name] = entry
+    else:
+        FUNCTION_dictionary[name] = entry
     pa.DECORATOR_STATE["pending"] = None
 
     if TRAIN_STATE["pending_main"]:

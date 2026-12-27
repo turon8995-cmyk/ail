@@ -3,6 +3,7 @@ import os
 
 from .frontend import compile_source, CompileError
 from ail_errors import err
+import ail_package
 from .sema import analyze
 from .codegen import Emitter
 
@@ -34,6 +35,7 @@ class Project:
         self.root = os.getcwd()
         self.py_imports = []   # AIL import 指向的 .py 绝对路径（去重）
         self.ail_imports = []  # import 的 .ail 源文件绝对路径（不含入口）
+        self.package_imports = []  # import 的包源文件绝对路径
         self.entry_path = None
 
     def compile_entry(self, path):
@@ -53,9 +55,28 @@ class Project:
 
         program = compile_source(source)
         info = analyze(program)
+        package_defaults = None
+        if program.package:
+            package_defaults = ail_package.load_package_defaults(
+                os.path.dirname(path), program.package)
 
         import_map = {}
         for imp in info.imports:
+            if getattr(imp, "package", None):
+                try:
+                    pkg_path = ail_package.find_package_path(imp.package)
+                except Exception:
+                    if info.has_try:
+                        import_map[id(imp)] = {"kind": "ail_missing", "rel": imp.rel}
+                        continue
+                    raise CompileError(
+                        err("E151", rel=repr(imp.rel), path=path))
+                if pkg_path not in self.package_imports:
+                    self.package_imports.append(pkg_path)
+                sub = self._compile(pkg_path, apply_mode=False)
+                import_map[id(imp)] = {"kind": "package", "module": sub,
+                                       "package": imp.package}
+                continue
             resolved = resolve_import(imp.rel)
             if resolved is None:
                 if info.has_try:
@@ -74,7 +95,10 @@ class Project:
                 import_map[id(imp)] = {"kind": "ail", "module": sub}
 
         emitter = Emitter(info, cython=self.cython, apply_mode=apply_mode,
-                          import_map=import_map, top_name=name)
+                          import_map=import_map, top_name=name,
+                          package=program.package,
+                          package_needs=program.package_needs,
+                          package_defaults=package_defaults)
         self.codes[path] = emitter.generate(program)
         self.order.append(path)
         return name

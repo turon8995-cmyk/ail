@@ -71,6 +71,14 @@ def get_value(env, name):
                     e = core.find_member(inst, member)
                     if e is not None:
                         return e.get("value")
+                    fn = core.find_func(inst, member)
+                    if fn is not None:
+                        return fn
+                if inst is not None:
+                    try:
+                        return getattr(inst, member)
+                    except AttributeError:
+                        pass
         if "." not in member:
             inst = get_value(env, obj)
             if isinstance(inst, str) and inst.startswith("@inst") and inst[5:].isdigit():
@@ -83,6 +91,12 @@ def get_value(env, name):
                 entry = inst[member]
                 if isinstance(entry, dict) and "value" in entry:
                     return entry["value"]
+            if inst is not None and not isinstance(
+                    inst, (str, int, float, bool, list, tuple, dict)):
+                try:
+                    return getattr(inst, member)
+                except AttributeError:
+                    pass
             # 集合/类本身作为限定符（&test.a / X.a）
             if obj in core.COLLECTIONS:
                 e = core.collection_member(obj, member)
@@ -112,12 +126,16 @@ def get_value(env, name):
         e = core.collection_member(coll, name)
         if e is not None:
             return e.get("value")
+    # 包上下文中的 need 参数
+    pkg = core.current_package()
+    if pkg is not None and name in pkg.values:
+        return pkg.values[name]
     # 再查全局
     for typ, table in env.items():
         if name in table:
             return table[name]
     if name in core.BOOLS:
-        return core.BOOLS[name]["value"]
+        return core.refresh_bool(name)
     if name in core.CLASSES:
         cls = core.CLASSES[name]
         latest = cls.instances.get(cls.latest_id) if cls.latest_id is not None else None

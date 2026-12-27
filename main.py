@@ -10,15 +10,42 @@ import ail_core as core
 import nn.nn_syntax
 import time
 from ail_errors import err, format_exc
+def _is_decorator_stmt(stmt):
+    if not stmt:
+        return False
+    if len(stmt) == 2 and (stmt[0] == "@" or stmt[0] == ">" or stmt[1] == "@" or stmt[1] == ">"):
+        return True
+    if len(stmt) == 3 and stmt[0] in ("@", ">") and stmt[2] in ("@", ">"):
+        return True
+    return False
+
+
 def src(text):
     tokens = tokenize(text)
     stmts = split_statements(tokens)
+    # 顶层 def（连同紧挨着的装饰器）先执行，函数可以在定义前被调用。
+    hoisted = set()
+    for i, stmt in enumerate(stmts):
+        if not stmt or stmt[0] != "def":
+            continue
+        j = i - 1
+        decos = []
+        while j >= 0 and _is_decorator_stmt(stmts[j]):
+            decos.append(j)
+            j -= 1
+        for k in reversed(decos):
+            if k not in hoisted:
+                run_stmt(stmts[k])
+                hoisted.add(k)
+        if i not in hoisted:
+            run_stmt(stmt)
+            hoisted.add(i)
     handled = []
     has_main = False
     # 先注册 &main / &exit / &try 的定义（这样 main 里或更早的报错能被 try 捕获；
     # 且 &main 若存在，无论定义在哪都最先运行）。
-    for stmt in stmts:
-        if not stmt or stmt[0] != "&":
+    for idx, stmt in enumerate(stmts):
+        if idx in hoisted or not stmt or stmt[0] != "&":
             continue
         try:
             info = ail_scene._parse_amp(stmt)
@@ -32,7 +59,9 @@ def src(text):
     if has_main:
         ail_scene.run_main()
         return
-    for stmt in stmts:
+    for idx, stmt in enumerate(stmts):
+        if idx in hoisted:
+            continue
         if any(stmt is h for h in handled):
             continue
         run_stmt(stmt)

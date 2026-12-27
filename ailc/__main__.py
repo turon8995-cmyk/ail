@@ -189,7 +189,7 @@ def cmd_cfg(argv):
 def _write_py_package(out_dir, project):
     """模块 + ailrt.py + ail_core.py + app.py + run.bat + 导入的 .py/.ail 源文件（递归、去注释）。"""
     written = project.write(out_dir, ".py")
-    for runtime_file in ("ailrt.py", "ail_core.py", "ail_errors.py"):
+    for runtime_file in ("ailrt.py", "ail_core.py", "ail_package.py", "ail_errors.py"):
         src = os.path.join(RUNTIME_DIR, runtime_file)
         if os.path.isfile(src):
             shutil.copyfile(src, os.path.join(out_dir, runtime_file))
@@ -228,6 +228,7 @@ def _write_py_package(out_dir, project):
                                         getattr(project, "root", None))
     written += [app, bat, os.path.join(out_dir, "ailrt.py"),
                 os.path.join(out_dir, "ail_core.py"),
+                os.path.join(out_dir, "ail_package.py"),
                 os.path.join(out_dir, "ail_errors.py")]
     return written, exported
 

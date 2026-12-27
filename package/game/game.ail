@@ -1,0 +1,22 @@
+#package game
+need screen,color
+
+def show() {
+    print(screen)
+    print(color)
+}
+
+&ga {
+    show()
+}
+
+&screen.new() {
+    string screen "100x50"
+    string background "white"
+    def square() {
+        print("square from " + background)
+    }
+    def create() {
+        square()
+    }
+}

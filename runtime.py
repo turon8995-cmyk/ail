@@ -35,7 +35,39 @@ def execute(stmt):
         if merged != stmt:
             stmt = merged
             head = stmt[0]
+    import ail_core as core
+    # 包参数设置语句：`game screen 90x10`
+    if (head in core.PACKAGES and len(stmt) >= 3
+            and stmt[1] not in (".", "=", "[", "(")):
+        import ail_package
+        return ail_package.handle_package_set(stmt)
     import ail_scene
+    import ail_package
+    # 包桥接层的语句级扩展（如 await、无等号赋值、&tk_quit），核心不认具体包
+    handled, result = ail_package.bridge_statement(stmt)
+    if handled:
+        return result
+    # 复合赋值 / 自增：x + 1 等价于 x += 1（也等价于 x = x + 1）
+    if (len(stmt) >= 3 and re.fullmatch(r'[A-Za-z_]\w*', head)
+            and stmt[1] in ("+", "-", "*", "/")):
+        op = stmt[1]
+        if len(stmt) >= 4 and stmt[2] == "=":
+            rhs = list(stmt[3:])
+        else:
+            rhs = list(stmt[2:])
+        from advanced_syntax import eval_expr
+        from base_syntax import merge_dotted as _merge_dotted
+        src = _merge_dotted([head, op] + rhs)
+        value = eval_expr(src)
+        if head in core.BOOLS:
+            core.set_bool(head, bool(value))
+        else:
+            pkg = core.current_package()
+            if pkg is not None and head in pkg.values:
+                pkg.values[head] = value
+            else:
+                ail_scene.set_var(head, value)
+        return None
     # 新语法：&main/&exit/&try/类实例 &xx 语句
     if head == "&":
         return ail_scene.handle_amp_stmt(stmt)

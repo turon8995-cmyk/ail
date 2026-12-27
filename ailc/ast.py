@@ -85,6 +85,8 @@ class Logical(Node):
 @dataclass
 class Program(Node):
     stmts: list
+    package: str = None
+    package_needs: list = None
 
 
 @dataclass
@@ -206,6 +208,22 @@ class Import(Node):
     rel: str
     namespace: str = None
     attribute: bool = False
+    package: str = None
+
+
+@dataclass
+class PackageSet(Node):
+    alias: str
+    param: str
+    value: str
+
+
+@dataclass
+class BlockAssign(Node):
+    """类/实例块内无类型成员覆写：`screen 90x80` / `background red`。"""
+    name: str
+    value: str
+    expr: object = None
 
 
 @dataclass

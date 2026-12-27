@@ -16,7 +16,8 @@ COLLECTIONS = {}        # name -> {"members": {}, "funcs": {}}
 CLASSES = {}            # class name -> AilClass
 BOOLS = {}              # name -> {"value": bool, "signals": [{"target":..., "args": raw}]}
 SIGNALS = {}            # name -> list of {"target": str, "args": raw}
-CURRENT = []            # 执行上下文栈：{"instance": AilInstance|None, "collection": str|None}
+CURRENT = []            # 执行上下文栈：{"instance": AilInstance|None, "collection": str|None, "package": PackageInstance|None}
+PACKAGES = {}           # alias -> PackageInstance
 
 MAIN_DEF = None         # {"body": callable, ...}
 EXIT_DEF = None         # {"name":..., "params": raw/parsed, "body": callable}
@@ -66,6 +67,7 @@ def reset():
     BOOLS.clear()
     SIGNALS.clear()
     CURRENT.clear()
+    PACKAGES.clear()
     global MAIN_DEF, EXIT_DEF, TRY_DEF, CALLBACK
     MAIN_DEF = EXIT_DEF = TRY_DEF = CALLBACK = None
 
@@ -196,6 +198,8 @@ def ensure_instance(cls, id=0, parent=None, body=None):
         inst.funcs[k] = v
     if inst.collection is None:
         inst.collection = cls.collection
+    if hasattr(cls, "package") and cls.package is not None:
+        inst.package = cls.package
     cls.instances[id] = inst
     cls.latest_id = id
     if body is not None:
@@ -307,10 +311,17 @@ def set_attr(obj, member, value):
             c["members"][member]["value"] = value
 
 
-def push_context(instance=None, collection_name=None):
+def push_context(instance=None, collection_name=None, package=None):
     if collection_name is None and instance is not None:
         collection_name = getattr(instance, "collection", None)
-    CURRENT.append({"instance": instance, "collection": collection_name})
+    if package is None:
+        package = getattr(instance, "package", None) if instance is not None else None
+        if package is None:
+            for c in reversed(CURRENT):
+                if c.get("package") is not None:
+                    package = c.get("package")
+                    break
+    CURRENT.append({"instance": instance, "collection": collection_name, "package": package})
 
 
 def pop_context():
@@ -332,21 +343,51 @@ def current_collection():
     return None
 
 
+def current_package():
+    for c in reversed(CURRENT):
+        if c.get("package") is not None:
+            return c["package"]
+    return None
+
+
 # ---------- 参数默认值/引用 ----------
 def ref_key(owner, member):
     return f"{owner}.{member}"
 
 
 # ---------- bool / signal ----------
-def get_bool(name):
+def refresh_bool(name):
+    """bool 变量的当前值；带 expr 时每次读取都重新求值（negated 表示 -x 反转）。"""
     b = BOOLS.get(name)
-    return b["value"] if b else None
+    if b is None:
+        return None
+    expr = b.get("expr")
+    if expr is not None and not b.get("_busy"):
+        b["_busy"] = True
+        try:
+            val = bool(expr())
+        finally:
+            b["_busy"] = False
+        if b.get("negated"):
+            val = not val
+        old = b.get("value", False)
+        b["value"] = val
+        if val and not old:
+            trigger_signals(name)
+    return b.get("value")
+
+
+def get_bool(name):
+    if name not in BOOLS:
+        return None
+    return refresh_bool(name)
 
 
 def set_bool(name, value, fire=True):
     value = bool(value)
-    old = BOOLS.get(name, {}).get("value", False)
-    BOOLS[name] = {"value": value, "signals": BOOLS.get(name, {}).get("signals", [])}
+    b = BOOLS.get(name, {})
+    old = b.get("value", False)
+    BOOLS[name] = {"value": value, "signals": b.get("signals", [])}
     if value and not old and fire:
         trigger_signals(name)
         return True
@@ -354,11 +395,14 @@ def set_bool(name, value, fire=True):
 
 
 def toggle_bool(name):
-    old = get_bool(name)
-    if old is None:
+    b = BOOLS.get(name)
+    if b is None:
         raise KeyError(name)
+    old = refresh_bool(name)
     new = not old
-    BOOLS[name]["value"] = new
+    if b.get("expr") is not None:
+        b["negated"] = not b.get("negated", False)
+    b["value"] = new
     if new and not old:
         trigger_signals(name)
     return new

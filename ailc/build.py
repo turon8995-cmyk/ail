@@ -202,6 +202,7 @@ def build_exe(project, out_dir, runtime_dir_path, pause=None, onefile=False):
         "--specpath", spec,
         "--hidden-import", "ailrt",
         "--hidden-import", "ail_core",
+        "--hidden-import", "ail_package",
         "--hidden-import", "numpy",
     ]
     for name in project.module_names:
@@ -257,6 +258,7 @@ def build_compiler(out_dir="build/compiler", names=("ailc", "ail")):
 
     ailrt_path = os.path.join(root, "ailrt.py")
     ail_core_path = os.path.join(root, "ail_core.py")
+    ail_package_path = os.path.join(root, "ail_package.py")
     ail_errors_path = os.path.join(root, "ail_errors.py")
     vendor_src = os.path.join(root, "_scratch", "toolchain", "pylibs")
     cfg_src = os.path.join(install_dir(), "config")
@@ -275,6 +277,7 @@ def build_compiler(out_dir="build/compiler", names=("ailc", "ail")):
             "--specpath", os.path.join(out_dir, "spec"),
             "--add-data", f"{ailrt_path}{os.pathsep}.",
             "--add-data", f"{ail_core_path}{os.pathsep}.",
+            "--add-data", f"{ail_package_path}{os.pathsep}.",
             "--add-data", f"{ail_errors_path}{os.pathsep}.",
             entry,
         ]

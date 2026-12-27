@@ -197,7 +197,8 @@ def split_statements(tokens):
                 if not (t == "layer_auto" and next_is_brace):
                     if (t == ">"
                             and ((prev_is_close_brace or prev_is_close_paren)
-                                 and cur and not _is_decorator_stmt(cur))):
+                                 and cur and not _is_decorator_stmt(cur))
+                            and getattr(t, "line", 0) > getattr(tokens[i-1], "line", 0)):
                         is_starter = True
                     else:
                         is_starter = (
@@ -212,10 +213,12 @@ def split_statements(tokens):
                            "if", "while", "bool")) and
                          cur[0] not in ("if", "while", "bool")) or
                         (prev_is_close_paren and is_ident(t) and cur
+                         and t not in ("and", "or", "not")
                          and not (i + 1 < len(tokens) and tokens[i+1] == "(")) or
-                        (i > 0 and tokens[i-1] == "]" and cur and is_ident(t)) or
+                        (i > 0 and tokens[i-1] == "]" and cur and is_ident(t)
+                         and t not in ("and", "or", "not")) or
                         (prev_is_close_brace and is_ident(t) and cur
-                         and t not in ("else", "elif"))
+                         and t not in ("else", "elif", "and", "or", "not"))
                         )
         if is_starter:
             stmts.append(Stmt(cur)); cur = []

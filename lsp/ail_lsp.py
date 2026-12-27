@@ -15,6 +15,7 @@
 不依赖第三方库；如果能从工作区导入 ailc，就用 frontend/sema 解析当前文档，
 解析失败（比如写到一半）时退回轻量文本扫描，尽量不打扰补全。
 """
+import importlib.util
 import json
 import os
 import re
@@ -466,7 +467,224 @@ def _member_items(sym, receiver, prefix):
     return col.result()
 
 
-def build_completions(text, line, character):
+_PACKAGE_LSP_CACHE = {}
+
+
+def _strip_quotes(value):
+    value = value.strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+        return value[1:-1]
+    return value
+
+
+def _acfg_line(raw):
+    """去掉注释（不碰引号里的 //）并返回去首尾空白的行。"""
+    out = []
+    in_str = None
+    i = 0
+    n = len(raw)
+    while i < n:
+        c = raw[i]
+        if in_str:
+            out.append(c)
+            if c == in_str:
+                in_str = None
+            i += 1
+            continue
+        if c in "\"'":
+            in_str = c
+            out.append(c)
+            i += 1
+            continue
+        if c == "/" and i + 1 < n and raw[i + 1] == "/":
+            break
+        out.append(c)
+        i += 1
+    return "".join(out).strip()
+
+
+def _read_package_index(root):
+    """读 config/packages.acfg，返回 name 段的 .ail 路径列表和 path 根目录列表。"""
+    names = []
+    paths = []
+    index = os.path.join(root, "config", "packages.acfg")
+    if not os.path.isfile(index):
+        return names, paths
+    section = None
+    try:
+        with open(index, "r", encoding="utf-8-sig") as f:
+            for raw in f:
+                s = _acfg_line(raw)
+                if not s:
+                    continue
+                if s.endswith(":") and ":" not in s[:-1]:
+                    section = s[:-1].strip()
+                    continue
+                if ":" not in s:
+                    continue
+                k, v = s.split(":", 1)
+                k = _strip_quotes(k)
+                v = _strip_quotes(v)
+                if section == "name" and k:
+                    names.append(k)
+                elif section == "path" and k:
+                    paths.append(k)
+    except OSError:
+        pass
+    return names, paths
+
+
+def _package_acfg_lsp(directory):
+    """读包目录 package.acfg 的顶层 lsp: 字段；没写时尝试 lsp.py。"""
+    rel = None
+    acfg = os.path.join(directory, "package.acfg")
+    if os.path.isfile(acfg):
+        section = None
+        try:
+            with open(acfg, "r", encoding="utf-8-sig") as f:
+                for raw in f:
+                    s = _acfg_line(raw)
+                    if not s:
+                        continue
+                    if s.endswith(":") and ":" not in s[:-1]:
+                        section = s[:-1].strip()
+                        continue
+                    if section is not None or ":" not in s:
+                        continue
+                    k, v = s.split(":", 1)
+                    if k.strip() == "lsp":
+                        rel = _strip_quotes(v)
+                        break
+        except OSError:
+            rel = None
+    if rel:
+        if os.path.isabs(rel):
+            return rel if os.path.isfile(rel) else None
+        cand = os.path.join(directory, rel)
+        return cand if os.path.isfile(cand) else None
+    cand = os.path.join(directory, "lsp.py")
+    return cand if os.path.isfile(cand) else None
+
+
+def _package_lsp_dirs(root):
+    names, paths = _read_package_index(root)
+    dirs = []
+    for rel in names:
+        p = rel if os.path.isabs(rel) else os.path.join(root, rel)
+        if os.path.isfile(p):
+            dirs.append(os.path.dirname(p))
+        elif os.path.isdir(p):
+            dirs.append(p)
+    base_dirs = paths or ["package", "packages"]
+    for base in base_dirs:
+        b = base if os.path.isabs(base) else os.path.join(root, base)
+        if not os.path.isdir(b):
+            continue
+        try:
+            entries = sorted(os.listdir(b))
+        except OSError:
+            continue
+        for name in entries:
+            d = os.path.join(b, name)
+            if os.path.isdir(d) and os.path.isfile(os.path.join(d, "package.acfg")):
+                dirs.append(d)
+    seen = set()
+    out = []
+    for d in dirs:
+        key = os.path.normcase(os.path.abspath(d))
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(d)
+    return out
+
+
+def _load_package_lsp(path):
+    key = os.path.normcase(os.path.abspath(path))
+    if key in _PACKAGE_LSP_CACHE:
+        return _PACKAGE_LSP_CACHE[key]
+    mod = None
+    try:
+        mod_name = "_ail_pkg_lsp_%s_%d" % (re.sub(r"\W+", "_", os.path.splitext(os.path.basename(path))[0]), len(_PACKAGE_LSP_CACHE))
+        spec = importlib.util.spec_from_file_location(mod_name, path)
+        if spec is not None and spec.loader is not None:
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+    except Exception:
+        traceback.print_exc(file=sys.stderr)
+        mod = None
+    _PACKAGE_LSP_CACHE[key] = mod
+    return mod
+
+
+def _package_lsps(root):
+    if not root or not os.path.isdir(root):
+        return []
+    mods = []
+    for d in _package_lsp_dirs(root):
+        path = _package_acfg_lsp(d)
+        if not path:
+            continue
+        mod = _load_package_lsp(path)
+        if mod is not None and callable(getattr(mod, "completions", None)):
+            mods.append(mod)
+    return mods
+
+
+def _package_completions(root, text, line, character, context):
+    items = []
+    exclusive = False
+    for mod in _package_lsps(root):
+        fn = getattr(mod, "completions")
+        try:
+            res = fn(text, line, character, context)
+        except TypeError:
+            try:
+                res = fn(text, line, character)
+            except Exception:
+                traceback.print_exc(file=sys.stderr)
+                continue
+        except Exception:
+            traceback.print_exc(file=sys.stderr)
+            continue
+        if not res:
+            continue
+        if isinstance(res, dict):
+            if res.get("exclusive"):
+                exclusive = True
+            for it in res.get("items") or []:
+                if isinstance(it, dict) and it.get("label") is not None:
+                    items.append(it)
+        elif isinstance(res, list):
+            for it in res:
+                if isinstance(it, dict) and it.get("label") is not None:
+                    items.append(it)
+    seen = set()
+    deduped = []
+    for it in items:
+        key = str(it.get("label", "")).lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        deduped.append(it)
+    return deduped, exclusive
+
+
+def _merge_pkg(result, pkg_items):
+    if not pkg_items:
+        return result
+    items = list(pkg_items)
+    seen = set(str(it.get("label", "")).lower() for it in items)
+    for it in result.get("items") or []:
+        key = str(it.get("label", "")).lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        items.append(it)
+    return {"isIncomplete": False, "items": items}
+
+
+def build_completions(text, line, character, root=None):
     """根据文档文本与 LSP 位置（UTF-16 列）返回补全结果。"""
     lines = text.split("\n")
     line = max(0, min(line, len(lines) - 1))
@@ -481,11 +699,27 @@ def build_completions(text, line, character):
     before_word = before_line[:m.start()] if m else before_line
     sym = collect_symbols(text)
 
+    # 包扩展 LSP（如 tk）：根目录默认取当前目录，查找 package.acfg 的 lsp: 字段。
+    if root is None:
+        cwd = os.getcwd()
+        if os.path.isdir(os.path.join(cwd, "package")) or os.path.isfile(os.path.join(cwd, "config", "packages.acfg")):
+            root = cwd
+    taken = set(sym.collections) | set(sym.classes) | set(sym.var_class) | set(sym.vars)
+    pkg_context = {
+        "prefix": prefix,
+        "before_line": before_line,
+        "before_word": before_word,
+        "taken_names": taken,
+    }
+    pkg_items, pkg_exclusive = _package_completions(root, text, line, character, pkg_context)
+    if pkg_exclusive:
+        return {"isIncomplete": False, "items": pkg_items}
+
     # 1) `.` 成员补全
     bw_stripped = before_word.rstrip()
     if bw_stripped.endswith("."):
         receiver = _trailing_receiver(bw_stripped[:-1])
-        return _member_items(sym, receiver, prefix)
+        return _merge_pkg(_member_items(sym, receiver, prefix), pkg_items)
 
     # 2) `X: ` 集合上下文
     mcoll = re.search(r"([A-Za-z_]\w*)\s*:\s*$", before_word)
@@ -500,7 +734,7 @@ def build_completions(text, line, character):
         for fname, params in sorted(c.get("funcs", {}).items()):
             col.add(fname, KIND_METHOD, "集合函数 %s(%s)" % (fname, _params_str(params)),
                     insert=fname + "()")
-        return col.result()
+        return _merge_pkg(col.result(), pkg_items)
 
     # 3) `&` 类/内置类上下文
     if bw_stripped.endswith("&"):
@@ -509,13 +743,13 @@ def build_completions(text, line, character):
             col.add(name, KIND_CLASS, "类/实例")
         for name in ("main", "exit", "try"):
             col.add(name, KIND_KEYWORD, "内置类 &" + name)
-        return col.result()
+        return _merge_pkg(col.result(), pkg_items)
 
     # 4) `train ` / `train layer` 上下文
     if re.search(r"\btrain\s+$", before_word):
         col = Collector(prefix)
         col.add("layer", KIND_KEYWORD, "train layer x{1,4,6,1}")
-        return col.result()
+        return _merge_pkg(col.result(), pkg_items)
 
     # 5) 装饰器 `>` / `@` 后给函数名
     if bw_stripped.endswith(">") or bw_stripped.endswith("@"):
@@ -523,7 +757,7 @@ def build_completions(text, line, character):
         for fname, params in sorted(sym.functions.items()):
             col.add(fname, KIND_FUNCTION, "函数 %s(%s)" % (fname, _params_str(params)),
                     insert=fname + "()")
-        return col.result()
+        return _merge_pkg(col.result(), pkg_items)
 
     # 6) 普通上下文：用户符号优先，再内置/关键字
     col = Collector(prefix)
@@ -540,7 +774,7 @@ def build_completions(text, line, character):
         col.add(bname, KIND_FUNCTION, "内置函数")
     for kname in KEYWORDS:
         col.add(kname, KIND_KEYWORD, "关键字")
-    return col.result()
+    return _merge_pkg(col.result(), pkg_items)
 
 
 def uri_to_path(uri):
@@ -706,8 +940,11 @@ class Server:
                 if text is None:
                     result = {"isIncomplete": False, "items": []}
                 else:
+                    path = uri_to_path(td.get("uri", ""))
+                    if path:
+                        self._discover_root(path)
                     result = build_completions(text, int(pos.get("line", 0)),
-                                               int(pos.get("character", 0)))
+                                               int(pos.get("character", 0)), root=self.root)
                 self._respond(msg_id, result)
             except Exception:
                 traceback.print_exc(file=sys.stderr)

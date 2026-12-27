@@ -145,6 +145,10 @@ def invalid_unary_minus():
 
 
 def assign_global(name, value, g):
+    pkg = core.current_package()
+    if pkg is not None and name in pkg.values:
+        pkg.values[name] = value
+        return
     if name in core.BOOLS:
         core.set_bool(name, value)
     else:
@@ -167,6 +171,140 @@ def eval_safe(fn, default=0):
         return fn()
     except (NameError, KeyError, IndexError):
         return default
+
+
+# ---------------- 包运行时支持 ----------------
+def set_package_value(name, value):
+    """包顶层/包函数里的变量声明写入当前包实例。"""
+    pkg = core.current_package()
+    if pkg is None:
+        raise NameError(err("E023", name=name))
+    pkg.values[name] = value
+    return value
+
+
+def execute_package(pkg):
+    if pkg.executed or pkg.executing:
+        return
+    missing = pkg.missing_needs()
+    if missing:
+        raise NameError(err("E173", name=pkg.alias, params=",".join(missing)))
+    pkg.executing = True
+    core.push_context(None, None, pkg)
+    try:
+        top = getattr(pkg, "top_fn", None)
+        if top is not None:
+            top()
+        pkg.executed = True
+    finally:
+        core.pop_context()
+        pkg.executing = False
+
+
+def ensure_executed(pkg):
+    if pkg.executed:
+        return pkg
+    if not pkg.ready():
+        raise NameError(err("E173", name=pkg.alias, params=",".join(pkg.missing_needs())))
+    execute_package(pkg)
+    return pkg
+
+
+def import_package_module(module_name, alias, g=None):
+    """编译期 import 的包：按别名创建独立包实例，顶层语句推迟到 need 齐后。"""
+    if alias in core.PACKAGES:
+        return core.PACKAGES[alias]
+    module = importlib.import_module(module_name)
+    info = getattr(module, "AIL_PACKAGE", None)
+    if not info:
+        raise NameError(err("E048", name=alias))
+    import ail_package
+    pkg = ail_package.PackageInstance(
+        alias, info.get("name") or alias, "",
+        info.get("needs") or [], info.get("defaults") or {})
+    pkg.module = module
+    pkg.top_fn = info.get("top")
+    core.PACKAGES[alias] = pkg
+    for name, meta in (info.get("functions") or {}).items():
+        if not meta:
+            continue
+        fn, params, decorator = meta
+        if fn is None:
+            continue
+        pkg.funcs[name] = make_entry(name, fn, list(params or []), decorator, kind="ail")
+    for name, fn in (info.get("pieces") or {}).items():
+        if fn is not None:
+            pkg.pieces[name] = fn
+    if pkg.ready():
+        execute_package(pkg)
+    return pkg
+
+
+def set_package_param(alias, param, value, g=None):
+    pkg = core.PACKAGES.get(alias)
+    if pkg is None:
+        return None
+    if param not in pkg.needs:
+        raise NameError(err("E174", name=pkg.alias, param=param))
+    pkg.values[param] = value
+    if pkg.alias in core.PACKAGES and pkg.ready() and not pkg.executed:
+        execute_package(pkg)
+    return value
+
+
+def run_piece(pkg, name, args=None):
+    fn = pkg.pieces.get(name)
+    if fn is None:
+        raise NameError(err("E176", name=name))
+    ensure_executed(pkg)
+    core.push_context(None, None, pkg)
+    try:
+        return fn()
+    finally:
+        core.pop_context()
+
+
+def call_package_func(pkg, name, args, fullname=None):
+    if name in pkg.pieces:
+        return run_piece(pkg, name, args)
+    ensure_executed(pkg)
+    fn = pkg.funcs.get(name)
+    if fn is None:
+        raise NameError(err("E048", name=fullname or name))
+    core.push_context(None, None, pkg)
+    try:
+        return call_entry(fn, args or [], fullname or name)
+    finally:
+        core.pop_context()
+
+
+def set_member_override(name, value_fn, raw):
+    """类/实例块内无类型覆写：先求值表达式，失败回退原始字符串。"""
+    try:
+        value = value_fn() if value_fn is not None else raw
+    except BaseException:
+        value = raw
+    target = core.current_instance()
+    if target is None:
+        coll = core.current_collection()
+        if coll:
+            core.set_attr(coll, name, value)
+            return None
+        raise NameError(err("E023", name=name))
+    core.set_attr(target, name, value)
+    return None
+
+
+def _package_piece_owner(base):
+    cur = core.current_package()
+    if cur is not None and base in cur.pieces:
+        return cur
+    matches = [p for p in core.PACKAGES.values() if base in p.pieces]
+    if len(matches) == 1:
+        return matches[0]
+    if len(matches) > 1:
+        raise NameError(err("E179", name=base))
+    return None
 
 
 def import_ail_missing(rel, namespace=None, attribute=None):
@@ -202,6 +340,9 @@ def getname(name, g):
         e = core.collection_member(coll, name)
         if e is not None:
             return e.get("value")
+    pkg = core.current_package()
+    if pkg is not None and name in pkg.values:
+        return pkg.values[name]
     key = "v_" + name
     if key in g:
         return g[key]
@@ -224,9 +365,13 @@ def getname(name, g):
 def setname(name, value, g):
     if _frame_set(name, value):
         return
+    pkg = core.current_package()
+    if pkg is not None and name in pkg.values:
+        pkg.values[name] = value
+        return
     key = "v_" + name
     if name in core.BOOLS:
-        core.BOOLS[name]["value"] = bool(value)
+        core.set_bool(name, bool(value))
         return
     g[key] = value
 
@@ -554,6 +699,57 @@ def _builtin(name, args):
     raise NameError(err("E048", name=name))
 
 
+_LIST_METHODS = ("forward", "append", "pop", "remove", "insert", "clear",
+                 "extend", "copy")
+
+
+def _call_list_method(target, method, args, name, head):
+    """列表方法；remove 按索引删除（AIL 约定）。"""
+    if method == "forward":
+        result = forward_network(target, args[0] if args else None)
+    elif method == "append":
+        if len(args) != 1:
+            raise TypeError(err("E050", name=name, count=1, given=len(args)))
+        target.append(args[0])
+        result = None
+    elif method == "extend":
+        if len(args) != 1:
+            raise TypeError(err("E050", name=name, count=1, given=len(args)))
+        target.extend(args[0])
+        result = None
+    elif method == "insert":
+        if len(args) != 2:
+            raise TypeError(err("E050", name=name, count=2, given=len(args)))
+        target.insert(int(float(args[0])), args[1])
+        result = None
+    elif method == "clear":
+        target.clear()
+        result = None
+    elif method == "copy":
+        result = list(target)
+    elif method == "pop":
+        if not args:
+            result = target.pop()
+        else:
+            idx = int(float(args[0]))
+            try:
+                result = target.pop(idx)
+            except IndexError:
+                raise IndexError(err("E027", name=head, index=idx))
+    elif method == "remove":
+        if len(args) != 1:
+            raise TypeError(err("E050", name=name, count=1, given=len(args)))
+        idx = int(float(args[0]))
+        try:
+            del target[idx]
+        except IndexError:
+            raise IndexError(err("E027", name=head, index=idx))
+        result = None
+    else:
+        raise AttributeError(method)
+    return res(name, result)
+
+
 def call_dynamic(name, args, g):
     global last_value
     if name == "callback":
@@ -579,6 +775,9 @@ def call_dynamic(name, args, g):
         return call_entry(v, args, name)
     if "." in name:
         head, method = name.rsplit(".", 1)
+        pkg = core.PACKAGES.get(head)
+        if pkg is not None:
+            return call_package_func(pkg, method, args or [], name)
         target = None
         try:
             target = getname(head, g)
@@ -589,9 +788,15 @@ def call_dynamic(name, args, g):
             target = cls.instances.get(cls.latest_id) if cls.latest_id is not None else cls
         if target is None and head in core.COLLECTIONS:
             target = core.COLLECTIONS[head]
-        if isinstance(target, list) and method == "forward":
-            result = forward_network(target, args[0] if args else None)
-            return res(name, result)
+        if target is None:
+            cur = core.current_instance()
+            if cur is not None:
+                hf = core.find_func(cur, head)
+                mf = core.find_func(cur, method)
+                if hf is not None and mf is not None:
+                    return call_entry(mf, args, name, cur)
+        if isinstance(target, list) and method in _LIST_METHODS:
+            return _call_list_method(target, method, args, name, head)
         if method == "get":
             val = args[0] if args else target
             setname(head, val, g)
@@ -643,6 +848,12 @@ def call_dynamic(name, args, g):
 
     entry = FUNCS.get(name)
     instance_ctx = None
+    if entry is None:
+        pkg = core.current_package()
+        if pkg is not None:
+            pe = pkg.funcs.get(name)
+            if pe is not None:
+                return call_entry(pe, args, name)
     if entry is None:
         cur = core.current_instance()
         if cur is not None:
@@ -770,11 +981,24 @@ def bind_specs(specs, args, g, inst=None):
 def _apply_desc_members_funcs(target, collection, desc, inst=None):
     if not desc:
         return None
-    for kind, name, val in desc.get("members") or []:
-        if isinstance(target, (core.AilInstance, core.AilClass)):
-            core.set_member(target, name, kind, val)
-        elif collection:
-            core.add_collection_member(collection, name, kind, val)
+    members = desc.get("members") or []
+    if members:
+        # 成员右值按声明顺序在类/实例上下文里求值（可引用前面的成员/参数）
+        core.push_context(
+            target if isinstance(target, (core.AilInstance, core.AilClass))
+            else None,
+            collection)
+        try:
+            for kind, name, val in members:
+                if (isinstance(val, tuple) and len(val) == 2
+                        and val[0] == "__thunk__"):
+                    val = val[1]()
+                if isinstance(target, (core.AilInstance, core.AilClass)):
+                    core.set_member(target, name, kind, val)
+                elif collection:
+                    core.add_collection_member(collection, name, kind, val)
+        finally:
+            core.pop_context()
     for name, pyfn, params, deco in desc.get("funcs") or []:
         if isinstance(target, core.AilInstance):
             entry = register_instance_func(target, name, pyfn, params, deco, collection)
@@ -792,9 +1016,20 @@ def _apply_desc_members_funcs(target, collection, desc, inst=None):
 
 def define_class_chain(base, collection, specs, parent, desc, g):
     specs = expand_specs(specs)
-    if isinstance(parent, str) and parent in core.CLASSES:
-        parent = core.CLASSES[parent]
+    pkg = core.current_package()
+    if pkg is not None and collection is None:
+        internal = pkg.classes.get(base)
+        if internal is None:
+            internal = pkg.prefix + base
+            pkg.classes[base] = internal
+        base = internal
+    if isinstance(parent, str):
+        if pkg is not None and parent in pkg.classes:
+            parent = pkg.classes[parent]
+        if isinstance(parent, str) and parent in core.CLASSES:
+            parent = core.CLASSES[parent]
     cls = core.define_class(base, collection, specs, parent, replace=True)
+    cls.package = pkg
     if collection:
         core.collection(collection).setdefault("classes", {})[base] = cls
     if desc is not None:
@@ -847,6 +1082,36 @@ def run_instance(inst, param_args=None):
 
 def amp_instance(base, collection, call_args, methods, desc, g):
     methods = methods or []
+    # 包片段：&ga()（当前包或全局唯一）与 &包别名.片段(...)/.类...
+    if collection is None:
+        if desc is None and not methods and call_args is not None:
+            owner = _package_piece_owner(base)
+            if owner is not None:
+                return run_piece(owner, base, call_args)
+        pkg = core.PACKAGES.get(base)
+        if pkg is not None:
+            ensure_executed(pkg)
+            if not methods:
+                return None
+            first, fargs = methods[0]
+            if first in pkg.pieces and desc is None:
+                return run_piece(pkg, first, fargs if fargs is not None else (call_args or []))
+            if first in pkg.classes:
+                internal = pkg.classes[first]
+                core.push_context(None, None, pkg)
+                try:
+                    inst = amp_instance(internal, None, call_args, methods[1:], desc, g)
+                    if desc is not None and inst is not None:
+                        run_instance(inst, None)
+                finally:
+                    core.pop_context()
+                return inst
+            return None
+    curpkg = core.current_package()
+    if curpkg is not None and collection is None:
+        mapped = curpkg.classes.get(base)
+        if mapped is not None:
+            base = mapped
     def method_args(name):
         for m, a in methods:
             if m == name:
@@ -902,6 +1167,32 @@ def amp_instance(base, collection, call_args, methods, desc, g):
 
 def amp_expr(base, call_args, methods, g):
     methods = methods or []
+    # 包片段/包类引用表达式
+    pkg = core.PACKAGES.get(base)
+    if pkg is None and not methods and call_args is not None:
+        owner = _package_piece_owner(base)
+        if owner is not None:
+            return run_piece(owner, base, call_args)
+    if pkg is not None:
+        if not methods:
+            return None
+        first, fargs = methods[0]
+        if first in pkg.pieces:
+            return run_piece(pkg, first, fargs if fargs is not None else (call_args or []))
+        if first in pkg.classes:
+            ensure_executed(pkg)
+            internal = pkg.classes[first]
+            core.push_context(None, None, pkg)
+            try:
+                return amp_instance(internal, None, call_args, methods[1:], None, g)
+            finally:
+                core.pop_context()
+        return None
+    curpkg = core.current_package()
+    if curpkg is not None:
+        mapped = curpkg.classes.get(base)
+        if mapped is not None:
+            base = mapped
     obj = None
     if base in core.CLASSES:
         cls = core.CLASSES[base]
@@ -974,6 +1265,15 @@ def instantiate(name, args):
 
 
 # ---------------- bool / signal ----------------
+def define_bool(name, fn):
+    """声明动态 bool：每次读取时重新求值 fn（与解释器一致）。"""
+    b = core.BOOLS.setdefault(name, {"value": False, "signals": []})
+    b["expr"] = fn
+    b["negated"] = False
+    core.refresh_bool(name)
+    return b.get("value")
+
+
 def set_bool(name, value):
     core.set_bool(name, bool(value))
 
