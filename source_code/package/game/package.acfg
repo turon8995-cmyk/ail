@@ -1,5 +1,0 @@
-type:"package"
-name:"game"
-need_default:
-screen:"100x50"
-color:"black"
