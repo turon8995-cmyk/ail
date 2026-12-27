@@ -1,0 +1,3 @@
+type:"package"
+name:"waitpkg"
+need_default:

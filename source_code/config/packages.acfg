@@ -1,0 +1,8 @@
+type : "package"
+
+name:
+package/game/game.ail : "game"
+package/tk/tk.ail : "tk"
+
+path:
+package/

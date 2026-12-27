@@ -1,0 +1,135 @@
+import tk
+
+tk title "AIL tk demo"
+tk background (238,242,247)
+
+&tk.id(1)
+{
+    screen
+    {
+        title "AIL 计算器"
+        size 560x380
+        position (120,120)
+        background (244,244,244)
+    }
+    graphics
+    {
+        new rect
+        {
+            name "panel"
+            position (20,20)
+            size (520,340)
+            background (255,255,255)
+            shape round
+        }
+        new rect
+        {
+            name "header"
+            position (0,0)
+            size (520,56)
+            background (52,120,246)
+            in "panel"
+        }
+        new rect
+        {
+            name "badge"
+            position (20,16)
+            size (120,24)
+            background (255,214,102)
+            in "panel"
+            shape round
+        }
+    }
+    control
+    {
+        new input
+        {
+            name "result"
+            position (240,100)
+            size (280,36)
+            text "0"
+        }
+        new button
+        {
+            name "btn7"
+            position (240,156)
+            size (120,40)
+            text "填入 7"
+            bind "digit"
+        }
+        new button
+        {
+            name "btnClear"
+            position (380,156)
+            size (120,40)
+            text "清空"
+            bind "clear"
+        }
+        new checkbox
+        {
+            name "check"
+            position (240,214)
+            size (300,64)
+            option
+            {
+                "选项A".bind("optA"),
+                "选项B".bind("optB")
+            }
+        }
+        new checkboxes
+        {
+            name "multi"
+            position (240,286)
+            size (300,76)
+            option
+            {
+                "多选1".bind("m1"),
+                "多选2".bind("m2")
+            }
+        }
+    }
+    singal
+    {
+        id "digit"
+        {
+            type "click"
+            set("result", "7")
+            print("click 7 -> " + get("result").value)
+        }
+        id "clear"
+        {
+            type "click"
+            set("result", "")
+            print("cleared")
+        }
+        id "optA"
+        {
+            type "options"
+            dict d get("check")
+            print("选项A: " + d["选项A"])
+        }
+        id "optB"
+        {
+            type "options"
+            print("选项B clicked")
+        }
+        id "m1"
+        {
+            type "options"
+            dict m get("multi")
+            print("多选1: " + m["多选1"])
+        }
+        id "m2"
+        {
+            type "options"
+            print("多选2 clicked")
+        }
+    }
+}
+
+&tk_quit
+{
+    print("window closed")
+}
+tk_quit.bind(1)
+tk.run(1)

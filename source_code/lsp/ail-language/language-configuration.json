@@ -1,0 +1,36 @@
+{
+    "comments": {
+        // AIL uses // for single-line comments (no block comments)
+        "lineComment": "//"
+    },
+    "brackets": [
+        ["{", "}"],
+        ["[", "]"],
+        ["(", ")"]
+    ],
+    "autoClosingPairs": [
+        ["{", "}"],
+        ["[", "]"],
+        ["(", ")"],
+        ["\"", "\""],
+        ["'", "'"]
+    ],
+    "surroundingPairs": [
+        ["{", "}"],
+        ["[", "]"],
+        ["(", ")"],
+        ["\"", "\""],
+        ["'", "'"]
+    ],
+    "indentationRules": {
+        "increaseIndentPattern": "^\\s*.*\\{\\s*$",
+        "decreaseIndentPattern": "^\\s*\\}"
+    },
+    "onEnterRules": [
+        {
+            // Pressing Enter after a // comment continues the comment on the next line
+            "beforeText": "^\\s*//.*$",
+            "action": { "indent": "none", "appendText": "// " }
+        }
+    ]
+}

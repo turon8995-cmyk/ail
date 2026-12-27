@@ -1,0 +1,7 @@
+type:"package"
+name:"tk"
+need_default:
+title:"AIL tk"
+background:"white"
+size:"400x300"
+position:"100,100"

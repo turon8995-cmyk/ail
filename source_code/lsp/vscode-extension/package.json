@@ -1,0 +1,35 @@
+{
+  "name": "ail-completion",
+  "displayName": "AIL Completion (LSP)",
+  "description": "AIL 语言的最小 LSP 补全（关键字、内置、当前文件符号、成员方法）",
+  "publisher": "ail",
+  "version": "0.0.1",
+  "engines": {
+    "vscode": "^1.80.0"
+  },
+  "categories": [
+    "Programming Languages"
+  ],
+  "activationEvents": [
+    "onLanguage:ail"
+  ],
+  "main": "./extension.js",
+  "contributes": {
+    "configuration": {
+      "title": "AIL Completion",
+      "properties": {
+        "ail.pythonPath": {
+          "type": "string",
+          "default": "python",
+          "description": "运行 ail_lsp.py 的 Python 可执行文件路径"
+        }
+      }
+    },
+    "commands": [
+      {
+        "command": "ail.restartServer",
+        "title": "AIL: Restart Completion Server"
+      }
+    ]
+  }
+}
